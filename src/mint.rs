@@ -1,9 +1,7 @@
 use secp256k1::{PublicKey, SECP256K1};
 
 use crate::bdhke::SecretKeyset;
-use crate::note::{
-    BaseNote, Error, Note, NoteRequest, NoteResponse, ReplaceRequest, WithdrawResponse,
-};
+use crate::note::{Error, Note, NoteRequest, NoteResponse, ReplaceRequest, WithdrawResponse};
 
 //users wallet builds this in purse::spend, through pspclient::spend or fspclient::spend, and sends it to the mint which handles it in mint::process_spend
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,22 +49,6 @@ impl Mint {
     pub fn new(issuer: PublicKey) -> Self {
         Self { issuer, spent: Spent::default() }
     }
-    //called by mint::process_spend when user pays a service with fsp or psp
-    pub fn accept(&mut self, notes: &[&BaseNote], keys: &SecretKeyset) -> Result<(), Error> {
-        if notes.iter().any(|note| note.issuer() != self.issuer) {
-            return Err(Error::WrongRequest);
-        }
-        if notes
-            .iter()
-            .any(|note| !keys.verify(note.amount(), note.signature(), &note.public_key()))
-        {
-            return Err(Error::InvalidSignature);
-        }
-        let public_keys: Vec<_> = notes.iter().map(|note| note.public_key()).collect();
-        self.spent.check(&public_keys)?;
-        self.spent.record(public_keys);
-        Ok(())
-    }
     //called by every mint before signing a request with mint::sign, also in fsp::exchange, refuses wrong issuer
     pub fn check<N: Note>(&self, requests: &[NoteRequest<N>]) -> Result<(), Error> {
         if requests.iter().any(|request| request.issuer != self.issuer) {
@@ -90,7 +72,19 @@ impl Mint {
         let paid = spent.checked_sub(u128::from(request.amount)).ok_or(Error::WrongAmount)?;
         NoteRequest::check_total(&request.change, paid)?;
         self.check(&request.change)?;
-        self.accept(&notes, keys)?;
+        //checks the paid notes belong to the mint, are correctly signed and unspent, then marks them spent before signing the change
+        if notes.iter().any(|note| note.issuer() != self.issuer) {
+            return Err(Error::WrongRequest);
+        }
+        if notes
+            .iter()
+            .any(|note| !keys.verify(note.amount(), note.signature(), &note.public_key()))
+        {
+            return Err(Error::InvalidSignature);
+        }
+        let public_keys: Vec<_> = notes.iter().map(|note| note.public_key()).collect();
+        self.spent.check(&public_keys)?;
+        self.spent.record(public_keys);
         let responses = self.sign(&request.change, keys, terms)?;
         Ok(SpendResponse { responses })
     }
