@@ -154,7 +154,7 @@ impl PspBurn {
         }
     }
     //called by psp::check_burns and psp::burn, getter for the public keys of a list of psp burns, checked against and then added to the spent list
-    pub fn public_keys(burns: &[Self]) -> impl Iterator<Item = PublicKey> + '_ {
+    fn public_keys(burns: &[Self]) -> impl Iterator<Item = PublicKey> + '_ {
         burns.iter().map(|burn| burn.public_key)
     }
 }

@@ -160,7 +160,7 @@ impl<N: Note> Hash for NoteRequest<N> {
 
 impl<N: Note> NoteRequest<N> {
     //called by a mint after it issues a note
-    pub fn complete(&self, keys: &SecretKeyset, terms: N::ResponseTerms) -> NoteResponse<N> {
+    fn complete(&self, keys: &SecretKeyset, terms: N::ResponseTerms) -> NoteResponse<N> {
         NoteResponse::new(self, keys, terms)
     }
     //called by mint through mint::sign after a batch of requests has passed the issuer check
@@ -216,7 +216,7 @@ impl<N: Note> Hash for NoteResponse<N> {
 }
 
 impl<N: Note> NoteResponse<N> {
-    pub fn new(request: &NoteRequest<N>, keys: &SecretKeyset, terms: N::ResponseTerms) -> Self {
+    fn new(request: &NoteRequest<N>, keys: &SecretKeyset, terms: N::ResponseTerms) -> Self {
         Self { point: request.point, signature: keys.sign(request.amount, &request.point), terms }
     }
     //called by the wallet through pendingnote::response, checks the response matches the requests blind point and
@@ -262,7 +262,7 @@ impl BaseNote {
         SECP256K1.sign_schnorr(digest, &keypair)
     }
     //called by the wallet on note to build a request for a mint to swap it
-    pub fn authorize<N: Note>(
+    fn authorize<N: Note>(
         self, request: NoteRequest<N>, issued: N::ResponseTerms,
     ) -> ReplaceRequest<N> {
         ReplaceRequest {
@@ -363,7 +363,7 @@ impl<N: Note> Purse<N> {
         &self.pending
     }
     //called by the wallet when picking notes to hand over in payment
-    pub fn withdraw(&mut self, request: &WithdrawRequest<N>) -> Result<WithdrawResponse<N>, Error> {
+    fn withdraw(&mut self, request: &WithdrawRequest<N>) -> Result<WithdrawResponse<N>, Error> {
         let index = self
             .notes
             .iter()
