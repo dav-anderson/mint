@@ -1,0 +1,14 @@
+[package]
+name = "mint"
+description = "Blind Diffie-Hellman Key Exchange on plain secp256k1: the blind-signature primitive a mint issues and redeems notes with."
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT"
+
+[dependencies]
+secp256k1 = { version = "0.30", default-features = false, features = ["global-context", "rand", "serde"] }
+sha2 = "0.10"
+rand = "0.8.5"
+air = { git = "https://github.com/ramp-stack/air", rev = "7a4408c" }
+serde = { version = "1", features = ["derive"] }
