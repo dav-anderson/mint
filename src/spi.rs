@@ -41,9 +41,13 @@ impl Spi {
     pub fn receive(
         &mut self, payload: &PspPurchaseRequest, txid: [u8; 32], sats: u64, now: u64,
     ) -> Result<(), Error> {
-        let init = self.psp.receive(payload, txid, sats, now)?;
-        let claim = Instance::new(self.secret.clone(), init).unwrap();
-        self.claims.insert(claim.id(), claim);
+        let (txid, claim_name, _denominations) = self.psp.receive(payload, txid, sats, now)?;
+        let location = ClaimContract::location(txid, claim_name);
+        let claim =
+            Instance::receive(self.secret.clone(), location).map_err(|_| Error::InvalidClaim)?;
+        //placeholder until AIR can create a contract at a given location, then the SPI posts the denominations owed so the wallet can make its claim requests
+        // claim.send(ClaimState::Unclaimed(denominations));
+        self.claims.insert(Id::from(txid), claim);
         Ok(())
     }
     //called by the SPI when it is handed an ESP exchange, ESP replace or PSP spend contract location, refuses any other contract and joins it

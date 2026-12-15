@@ -1,4 +1,4 @@
-use air::{Id, Instance, Location, Name, Request, Resolver, Response, Secret};
+use air::{Id, Instance, Location, Name, Output, Request, Resolver, Response, Secret};
 use bitcoin::absolute::LockTime;
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::script::PushBytesBuf;
@@ -27,6 +27,7 @@ const SPI_ADDRESS: &str = "bc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq9e75rs";
 pub struct PurchaseDraft {
     pub transaction: Transaction,
     pub purchase_key: Secret,
+    pub psp_mint: PublicKey,
 }
 
 //tags an AIR contract id as a PSP claim, ESP exchange, FSP exchange, ESP replace or PSP/FSP spend, so one start/request/response covers every contract
@@ -110,8 +111,8 @@ impl Wallet {
     pub fn draft_purchase(&self, psp_mint: &PublicKey, sats: u64) -> PurchaseDraft {
         self.psp_wallet.draft_purchase(psp_mint, sats)
     }
-    pub fn record_purchase(&mut self, txid: [u8; 32], purchase_key: Secret, psp_mint: PublicKey) {
-        self.psp_wallet.record_purchase(txid, purchase_key, psp_mint)
+    pub fn record_purchase(&mut self, draft: PurchaseDraft, txid: [u8; 32]) {
+        self.psp_wallet.record_purchase(draft, txid)
     }
     //called by the wallet to initiate a swap of PSP for ESP, returns the exchange contract location to hand to the SPI
     pub fn esp_exchange(
@@ -222,21 +223,13 @@ impl PspPurchase {
         self.pending.clear();
         Ok(notes)
     }
-    //called by the wallet to mark a psppurchase as complete
-    fn is_done(&self) -> bool {
-        self.pending.is_empty()
-            && matches!(
-                self.instance.confirmed().map(ClaimContract::state),
-                Some(ClaimState::Responses(_))
-            )
-    }
 }
 
 //wallet side, PSP purse + any purchases still pending
 #[derive(Debug, Default)]
 pub struct PspWallet {
     psp: Purse<PspNote>,
-    purchases: Vec<PspPurchase>,
+    purchases: HashMap<Id, PspPurchase>,
     spends: WalletContracts<SpendRequest<PspNote>>,
 }
 
@@ -264,28 +257,31 @@ impl PspWallet {
                 },
             ],
         };
-        PurchaseDraft { transaction, purchase_key }
+        PurchaseDraft { transaction, purchase_key, psp_mint: *psp_mint }
     }
     //called by the wallet after it funds the purchasedraft's transaction, records the txid so it can be logged before the transaction is broadcast
-    pub fn record_purchase(&mut self, txid: [u8; 32], purchase_key: Secret, psp_mint: PublicKey) {
-        let location = ClaimContract::location(txid, purchase_key.name());
-        self.purchases.push(PspPurchase {
-            issuer: psp_mint,
-            pending: Vec::new(),
-            instance: Instance::receive(purchase_key, location).unwrap(),
-        });
+    pub fn record_purchase(&mut self, draft: PurchaseDraft, txid: [u8; 32]) {
+        let location = ClaimContract::location(txid, draft.purchase_key.name());
+        self.purchases.insert(
+            Id::from(txid),
+            PspPurchase {
+                issuer: draft.psp_mint,
+                pending: Vec::new(),
+                instance: Instance::receive(draft.purchase_key, location).unwrap(),
+            },
+        );
     }
     pub fn start(&mut self) -> HashMap<ContractKey, Request> {
         let purchases = self
             .purchases
             .iter_mut()
-            .map(|purchase| (ContractKey::Psp(purchase.instance.id()), purchase.instance.start()));
+            .map(|(id, purchase)| (ContractKey::Psp(*id), purchase.instance.start()));
         let spends = self.spends.start().into_iter();
         purchases.chain(spends.map(|(id, start)| (ContractKey::PspSpend(id), start))).collect()
     }
     pub fn request(&mut self) -> HashMap<ContractKey, Request> {
-        let purchases = self.purchases.iter_mut().filter_map(|purchase| {
-            Some((ContractKey::Psp(purchase.instance.id()), purchase.instance.request()?))
+        let purchases = self.purchases.iter_mut().filter_map(|(id, purchase)| {
+            Some((ContractKey::Psp(*id), purchase.instance.request()?))
         });
         let spends = self.spends.request().into_iter();
         purchases.chain(spends.map(|(id, request)| (ContractKey::PspSpend(id), request))).collect()
@@ -293,20 +289,20 @@ impl PspWallet {
     pub async fn response<R: Resolver>(
         &mut self, resolver: &mut R, id: Id, response: Response, keyset: &MintKeyset,
     ) -> Result<(), Error> {
-        let purchase = self
-            .purchases
-            .iter_mut()
-            .find(|purchase| purchase.instance.id() == id)
-            .ok_or(Error::UnknownClaim)?;
-        purchase.instance.response(resolver, response).await;
-        match purchase.instance.confirmed().map(ClaimContract::state).cloned() {
-            Some(ClaimState::Unclaimed(denominations)) if purchase.pending.is_empty() => {
+        let purchase = self.purchases.get_mut(&id).ok_or(Error::UnknownClaim)?;
+        match purchase.instance.response(resolver, response).await {
+            Output::Init(_) => {
+                let Some(ClaimState::Unclaimed(denominations)) =
+                    purchase.instance.confirmed().map(ClaimContract::state).cloned()
+                else {
+                    return Ok(());
+                };
                 purchase.answer(denominations)
             }
-            Some(ClaimState::Responses(responses)) => {
+            Output::Read(Ok(Some(responses)), _) => {
                 let notes = purchase.unblind_all(responses, keyset)?;
                 self.psp.add(notes);
-                self.retire();
+                self.purchases.remove(&id);
                 Ok(())
             }
             _ => Ok(()),
@@ -330,10 +326,6 @@ impl PspWallet {
         &mut self, resolver: &mut R, id: Id, response: Response, keyset: &MintKeyset,
     ) -> Result<(), Error> {
         self.spends.response(resolver, id, response, &mut self.psp, |_| *keyset).await
-    }
-    //called by pspwallet::response to discard completed purchases
-    fn retire(&mut self) {
-        self.purchases.retain(|purchase| !purchase.is_done());
     }
 }
 
