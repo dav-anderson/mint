@@ -1,328 +1,453 @@
-use rand::thread_rng;
-use secp256k1::{PublicKey, SECP256K1, SecretKey};
+use air::{Id, Instance, Location, Name, Request, Resolver, Response, Secret};
+use bitcoin::absolute::LockTime;
+use bitcoin::address::NetworkUnchecked;
+use bitcoin::script::PushBytesBuf;
+use bitcoin::transaction::Version;
+use bitcoin::{Address, Amount, Network, ScriptBuf, Transaction, TxOut};
+use secp256k1::PublicKey;
+
+use std::collections::HashMap;
 
 use crate::bdhke::{Denomination, MintKeyset};
-use crate::esp::{EspExchangeRequest, EspExchangeResponse};
-use crate::fsp::{FspExchangeRequest, FspExchangeResponse};
+use crate::claim_contract::{
+    ClaimContract, ClaimState, ExchangeContract, ExchangeState, Instances, Sent,
+};
+use crate::esp::EspExchangeRequest;
+use crate::fsp::FspExchangeRequest;
 use crate::mint::SpendRequest;
 use crate::note::{
-    Error, EspNote, FspNote, Month, Note, NoteRequest, NoteResponse, PendingNote, PspNote, Purse,
+    Error, EspNote, FspNote, Month, Note, NoteResponse, PendingNote, PspNote, Purse,
     WithdrawRequest,
 };
-use crate::psp::{
-    PspBurn, PspClaimRequest, PspClaimResponse, PspPurchaseRequest, PspPurchaseResponse,
-    UnclaimedNote,
-};
+use crate::psp::{PspBurn, PspPurchaseRequest};
 
-type ClaimId = ([u8; 32], u32);
+const SPI_ADDRESS: &str = "bc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq9e75rs";
+
+#[derive(Clone, Debug)]
+pub struct PurchaseDraft {
+    pub transaction: Transaction,
+    pub purchase_key: Secret,
+}
+
+//tags an AIR contract id as a PSP claim, ESP exchange, FSP exchange, ESP replace or PSP/FSP spend, so one start/request/response covers every contract
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ContractKey {
+    Psp(Id),
+    Esp(Id),
+    Fsp(Id),
+    Replace(Id),
+    PspSpend(Id),
+    FspSpend(Id),
+}
+
+//wallet side map of the AIR exchange contracts of one request type, creates them, lists their AIR requests and, once an answer is confirmed, unblinds the signed notes into the purse and drops the contract
+#[derive(Debug)]
+struct WalletContracts<X: Sent> {
+    contracts: HashMap<Id, Instance<ExchangeContract<X>>>,
+}
+
+impl<X: Sent> Default for WalletContracts<X> {
+    fn default() -> Self {
+        Self { contracts: HashMap::new() }
+    }
+}
+
+impl<X: Sent> WalletContracts<X> {
+    fn create(&mut self, request: X, server: Name) -> Result<Location, Error> {
+        let instance =
+            Instance::new(Secret::new(), (server, request)).map_err(|_| Error::WrongRequest)?;
+        let location = *instance.location();
+        self.contracts.insert(instance.id(), instance);
+        Ok(location)
+    }
+    fn start(&mut self) -> HashMap<Id, Request> {
+        self.contracts.start()
+    }
+    fn request(&mut self) -> HashMap<Id, Request> {
+        self.contracts.request()
+    }
+    async fn response<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response, purse: &mut Purse<X::Note>,
+        keyset: impl Fn(<X::Note as Note>::ResponseTerms) -> MintKeyset,
+    ) -> Result<(), Error> {
+        let contract = self.contracts.get_mut(&id).ok_or(Error::UnknownClaim)?;
+        contract.response(resolver, response).await;
+        if let Some(ExchangeState::Answered(responses)) =
+            contract.confirmed().map(ExchangeContract::state).cloned()
+        {
+            purse.complete_all(responses, keyset)?;
+            self.contracts.remove(&id);
+        }
+        Ok(())
+    }
+}
 
 //every RAMP app user, every developer, and every SPI/ASO holds an ecash wallet
 #[derive(Debug, Default)]
 pub struct Wallet {
-    pub psp_client: PspClient,
-    pub esp_client: EspClient,
-    pub fsp_client: FspClient,
+    psp_wallet: PspWallet,
+    esp_wallet: EspWallet,
+    fsp_wallet: FspWallet,
 }
 
 impl Wallet {
     pub fn new() -> Self {
         Self::default()
     }
+    pub fn psp_notes(&self) -> &Purse<PspNote> {
+        &self.psp_wallet.psp
+    }
+    pub fn esp_notes(&self) -> &Purse<EspNote> {
+        &self.esp_wallet.esp
+    }
+    pub fn fsp_notes(&self) -> &Purse<FspNote> {
+        &self.fsp_wallet.fsp
+    }
+    //called by the ASO to reach the wallet's ESP purse, which the FSP mint uses to hold and finish the ESP swapped in from users
+    pub fn esp_purse(&mut self) -> &mut Purse<EspNote> {
+        &mut self.esp_wallet.esp
+    }
+    pub fn draft_purchase(&self, psp_mint: &PublicKey, sats: u64) -> PurchaseDraft {
+        self.psp_wallet.draft_purchase(psp_mint, sats)
+    }
+    pub fn record_purchase(&mut self, txid: [u8; 32], purchase_key: Secret, psp_mint: PublicKey) {
+        self.psp_wallet.record_purchase(txid, purchase_key, psp_mint)
+    }
+    //called by the wallet to initiate a swap of PSP for ESP, returns the exchange contract location to hand to the SPI
+    pub fn esp_exchange(
+        &mut self, burn: &[WithdrawRequest<PspNote>], service: PublicKey, issuer: PublicKey,
+        amounts: &[Denomination], spi: Name,
+    ) -> Result<Location, Error> {
+        let psp = &mut self.psp_wallet.psp;
+        self.esp_wallet.exchange(psp, burn, service, issuer, amounts, spi)
+    }
+    //called by the wallet to initiate a swap of ESP for FSP, returns the exchange contract location to hand to the ASO
+    pub fn fsp_exchange(
+        &mut self, spend: &[WithdrawRequest<EspNote>], service: PublicKey,
+        amounts: &[Denomination], aso: Name,
+    ) -> Result<Location, Error> {
+        let esp = &mut self.esp_wallet.esp;
+        self.fsp_wallet.exchange(esp, spend, service, amounts, aso)
+    }
+    //called by the wallet to pay with PSP, returns the spend contract location to hand to the SPI
+    pub fn psp_spend(
+        &mut self, spend: &[WithdrawRequest<PspNote>], psp_mint: PublicKey, amount: u64,
+        change: &[Denomination], spi: Name,
+    ) -> Result<Location, Error> {
+        self.psp_wallet.spend(spend, psp_mint, amount, change, spi)
+    }
+    //called by the wallet to pay a service with FSP, returns the spend contract location to hand to the ASO
+    pub fn fsp_spend(
+        &mut self, spend: &[WithdrawRequest<FspNote>], service: PublicKey, amount: u64,
+        change: &[Denomination], aso: Name,
+    ) -> Result<Location, Error> {
+        self.fsp_wallet.spend(spend, service, amount, change, aso)
+    }
+    //called by the wallet, returns the AIR requests to send for every pending purchase and exchange, tagged by contract kind
+    pub fn start(&mut self) -> HashMap<ContractKey, Request> {
+        let psp = self.psp_wallet.start().into_iter();
+        psp.chain(self.esp_wallet.start()).chain(self.fsp_wallet.start()).collect()
+    }
+    //called by the wallet, returns the AIR requests to send for every pending purchase and exchange, tagged by contract kind
+    pub fn request(&mut self) -> HashMap<ContractKey, Request> {
+        let psp = self.psp_wallet.request().into_iter();
+        psp.chain(self.esp_wallet.request()).chain(self.fsp_wallet.request()).collect()
+    }
+    //called by the wallet with AIR's answer for one PSP purchase
+    pub async fn psp_response<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response, keyset: &MintKeyset,
+    ) -> Result<(), Error> {
+        self.psp_wallet.response(resolver, id, response, keyset).await
+    }
+    //called by the wallet with AIR's answer for one ESP exchange
+    pub async fn esp_response<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response,
+        keyset: impl Fn(Month) -> MintKeyset,
+    ) -> Result<(), Error> {
+        self.esp_wallet.response(resolver, id, response, keyset).await
+    }
+    //called by the wallet with AIR's answer for one FSP exchange
+    pub async fn fsp_response<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response, keyset: &MintKeyset,
+    ) -> Result<(), Error> {
+        self.fsp_wallet.response(resolver, id, response, keyset).await
+    }
+    //called by the wallet with AIR's answer for one PSP spend
+    pub async fn psp_spend_response<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response, keyset: &MintKeyset,
+    ) -> Result<(), Error> {
+        self.psp_wallet.spend_response(resolver, id, response, keyset).await
+    }
+    //called by the wallet with AIR's answer for one FSP spend
+    pub async fn fsp_spend_response<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response, keyset: &MintKeyset,
+    ) -> Result<(), Error> {
+        self.fsp_wallet.spend_response(resolver, id, response, keyset).await
+    }
 }
 
 //wallet's record of one purchase, claim secret, payload, txid, pending notes, this is dropped after it's claimed
 #[derive(Debug)]
-pub struct PspPurchase {
-    secret: SecretKey,
+struct PspPurchase {
     issuer: PublicKey,
-    payload: PspPurchaseRequest,
-    txid: Option<[u8; 32]>,
-    pending: Vec<(ClaimId, PendingNote<PspNote>)>,
-    claimed: Vec<ClaimId>,
+    pending: Vec<PendingNote<PspNote>>,
+    instance: Instance<ClaimContract>,
 }
 
 impl PspPurchase {
-    //returns a claim public key from a claim secret
-    pub fn claim(&self) -> PublicKey {
-        self.secret.public_key(SECP256K1)
-    }
-    //returns a psppurchaserequest to the buyers wallet when they purchase psp
-    pub fn payload(&self) -> &PspPurchaseRequest {
-        &self.payload
-    }
-    //stores a btc payment txid
-    fn record_txid(&mut self, txid: [u8; 32]) {
-        self.txid = Some(txid);
-    }
     //called after the mint sends the wallet its psppurchaseresponse, the wallet makes its psp claim requests
-    fn answer(&mut self, claims: &PspPurchaseResponse) -> Vec<PspClaimRequest> {
-        claims.notes.iter().map(|note| self.answer_note(claims.txid, note)).collect()
+    fn answer(&mut self, denominations: Vec<Denomination>) -> Result<(), Error> {
+        self.pending = denominations
+            .into_iter()
+            .map(|amount| PendingNote::new(amount, (), self.issuer))
+            .collect();
+        let requests = self.pending.iter().map(PendingNote::request).collect();
+        self.instance.send(ClaimState::Requests(requests)).map_err(|()| Error::InvalidClaim)?;
+        Ok(())
     }
     //called after mint sends the wallet its pspclaimresponse, turns the mint's blind signature into spendable notes
     fn unblind_all(
-        &mut self, claimed: PspClaimResponse, keyset: &MintKeyset,
+        &mut self, responses: Vec<NoteResponse<PspNote>>, keyset: &MintKeyset,
     ) -> Result<Vec<PspNote>, Error> {
-        let key = (claimed.txid, claimed.id);
-        if !self.pending.iter().any(|(pending, _)| *pending == key) {
-            return Err(Error::WrongTxid);
+        if responses.len() != self.pending.len() {
+            return Err(Error::InvalidProof);
         }
-        let found = self.find_all(key, claimed.responses)?;
-        let indices: Vec<usize> = found.iter().map(|(index, _)| *index).collect();
-        let notes = found
-            .into_iter()
-            .map(|(index, response)| self.pending[index].1.clone().response(response, keyset))
+        let notes = self
+            .pending
+            .iter()
+            .cloned()
+            .zip(responses)
+            .map(|(pending, response)| pending.response(response, keyset))
             .collect::<Result<Vec<_>, Error>>()?;
-        self.remove(&indices);
-        if !self.pending.iter().any(|(pending, _)| *pending == key) {
-            self.claimed.push(key);
-        }
+        self.pending.clear();
         Ok(notes)
     }
     //called by the wallet to mark a psppurchase as complete
     fn is_done(&self) -> bool {
-        self.txid.is_some_and(|txid| {
-            self.claimed.iter().any(|(claimed, _)| *claimed == txid)
-                && !self.pending.iter().any(|((pending, _), _)| *pending == txid)
-        })
-    }
-    //called by the wallet on each unclaimednote in a psppurchaseresponse
-    fn answer_note(&mut self, txid: [u8; 32], note: &UnclaimedNote) -> PspClaimRequest {
-        let key = (txid, note.id);
-        if !self.answered(key) {
-            let issuer = self.issuer;
-            let pending = Denomination::split(note.amount)
-                .into_iter()
-                .map(|amount| (key, PendingNote::new(amount, (), issuer)));
-            self.pending.extend(pending);
-        }
-        let requests = self
-            .pending
-            .iter()
-            .filter(|(pending, _)| *pending == key)
-            .map(|(_, pending)| pending.request())
-            .collect();
-        PspClaimRequest::new(txid, note, &self.issuer, requests, &self.secret)
-    }
-    //called on a psppurchase, returns true if a note is already claimed or has pending notes
-    fn answered(&self, key: ClaimId) -> bool {
-        self.claimed.contains(&key) || self.pending.iter().any(|(pending, _)| *pending == key)
-    }
-    //calls a single signed note in a pspclaimresponse within .find_all()
-    fn find(&self, key: ClaimId, response: &NoteResponse<PspNote>) -> Result<usize, Error> {
-        self.pending
-            .iter()
-            .position(|(pending_key, pending)| {
-                *pending_key == key && pending.point() == response.point
-            })
-            .ok_or(Error::InvalidProof)
-    }
-    //calls every signed note in a pspclaimresponse
-    fn find_all(
-        &self, key: ClaimId, responses: Vec<NoteResponse<PspNote>>,
-    ) -> Result<Vec<(usize, NoteResponse<PspNote>)>, Error> {
-        let mut found = responses
-            .into_iter()
-            .map(|response| Ok((self.find(key, &response)?, response)))
-            .collect::<Result<Vec<_>, Error>>()?;
-        found.sort_by_key(|(index, _)| *index);
-        found.dedup_by_key(|(index, _)| *index);
-        Ok(found)
-    }
-    //called at the end of a claim after unblinding a note into the purse
-    fn remove(&mut self, indices: &[usize]) {
-        self.pending = std::mem::take(&mut self.pending)
-            .into_iter()
-            .enumerate()
-            .filter(|(index, _)| !indices.contains(index))
-            .map(|(_, pending)| pending)
-            .collect();
+        self.pending.is_empty()
+            && matches!(
+                self.instance.confirmed().map(ClaimContract::state),
+                Some(ClaimState::Responses(_))
+            )
     }
 }
 
 //wallet side, PSP purse + any purchases still pending
 #[derive(Debug, Default)]
-pub struct PspClient {
-    pub psp: Purse<PspNote>,
+pub struct PspWallet {
+    psp: Purse<PspNote>,
     purchases: Vec<PspPurchase>,
+    spends: WalletContracts<SpendRequest<PspNote>>,
 }
 
-impl PspClient {
+impl PspWallet {
     //called by the wallet to start a psp purchase
-    pub fn acquire(&mut self, psp_mint: &PublicKey) -> PublicKey {
-        let secret = SecretKey::new(&mut thread_rng());
-        let payload = PspPurchaseRequest::new(psp_mint, &secret.public_key(SECP256K1));
+    pub fn draft_purchase(&self, psp_mint: &PublicKey, sats: u64) -> PurchaseDraft {
+        let purchase_key = Secret::new();
+        let payload = PspPurchaseRequest::new(psp_mint, purchase_key.name());
+        let spi = SPI_ADDRESS
+            .parse::<Address<NetworkUnchecked>>()
+            .unwrap()
+            .require_network(Network::Bitcoin)
+            .unwrap();
+        let transaction = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: Vec::new(),
+            output: vec![
+                TxOut { value: Amount::from_sat(sats), script_pubkey: spi.script_pubkey() },
+                TxOut {
+                    value: Amount::ZERO,
+                    script_pubkey: ScriptBuf::new_op_return(
+                        PushBytesBuf::try_from(payload.0).unwrap(),
+                    ),
+                },
+            ],
+        };
+        PurchaseDraft { transaction, purchase_key }
+    }
+    //called by the wallet after it funds the purchasedraft's transaction, records the txid so it can be logged before the transaction is broadcast
+    pub fn record_purchase(&mut self, txid: [u8; 32], purchase_key: Secret, psp_mint: PublicKey) {
+        let location = ClaimContract::location(txid, purchase_key.name());
         self.purchases.push(PspPurchase {
-            secret,
-            issuer: *psp_mint,
-            payload,
-            txid: None,
+            issuer: psp_mint,
             pending: Vec::new(),
-            claimed: Vec::new(),
+            instance: Instance::receive(purchase_key, location).unwrap(),
         });
-        self.purchases.last().unwrap().claim()
     }
-    //called by the wallet to read one purchase, to read the payload or the claim key, or look up a purchase
-    pub fn purchase(&mut self, claim: &PublicKey) -> Result<&mut PspPurchase, Error> {
-        self.purchases
+    pub fn start(&mut self) -> HashMap<ContractKey, Request> {
+        let purchases = self
+            .purchases
             .iter_mut()
-            .find(|purchase| purchase.claim() == *claim)
-            .ok_or(Error::UnknownClaim)
+            .map(|purchase| (ContractKey::Psp(purchase.instance.id()), purchase.instance.start()));
+        let spends = self.spends.start().into_iter();
+        purchases.chain(spends.map(|(id, start)| (ContractKey::PspSpend(id), start))).collect()
     }
-    //called by the wallet after the BTC payment is broadcast to record the txid
-    pub fn record_txid(&mut self, claim: &PublicKey, txid: [u8; 32]) -> Result<(), Error> {
-        self.purchase(claim)?.record_txid(txid);
-        self.retire();
-        Ok(())
+    pub fn request(&mut self) -> HashMap<ContractKey, Request> {
+        let purchases = self.purchases.iter_mut().filter_map(|purchase| {
+            Some((ContractKey::Psp(purchase.instance.id()), purchase.instance.request()?))
+        });
+        let spends = self.spends.request().into_iter();
+        purchases.chain(spends.map(|(id, request)| (ContractKey::PspSpend(id), request))).collect()
     }
-    //called by the wallet when the mint's psppurchaseresponse arrives
-    pub fn answer(
-        &mut self, claim: &PublicKey, claims: &PspPurchaseResponse,
-    ) -> Result<Vec<PspClaimRequest>, Error> {
-        Ok(self.purchase(claim)?.answer(claims))
-    }
-    //called by the wallet when the mint's pspclaimresponse arrives
-    pub fn complete(
-        &mut self, claim: &PublicKey, claimed: PspClaimResponse, keyset: &MintKeyset,
+    pub async fn response<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response, keyset: &MintKeyset,
     ) -> Result<(), Error> {
-        let notes = self.purchase(claim)?.unblind_all(claimed, keyset)?;
-        self.psp.add(notes);
-        self.retire();
-        Ok(())
+        let purchase = self
+            .purchases
+            .iter_mut()
+            .find(|purchase| purchase.instance.id() == id)
+            .ok_or(Error::UnknownClaim)?;
+        purchase.instance.response(resolver, response).await;
+        match purchase.instance.confirmed().map(ClaimContract::state).cloned() {
+            Some(ClaimState::Unclaimed(denominations)) if purchase.pending.is_empty() => {
+                purchase.answer(denominations)
+            }
+            Some(ClaimState::Responses(responses)) => {
+                let notes = purchase.unblind_all(responses, keyset)?;
+                self.psp.add(notes);
+                self.retire();
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
-    //called by the wallet to build a spendrequest for PSP
+    //called by the wallet to build a spendrequest for PSP, creates the spend contract and returns its location to hand to the SPI
     pub fn spend(
         &mut self, spend: &[WithdrawRequest<PspNote>], psp_mint: PublicKey, amount: u64,
-        change: &[Denomination],
-    ) -> Result<SpendRequest<PspNote>, Error> {
-        self.psp.spend(spend, change, (), psp_mint, amount)
+        change: &[Denomination], spi: Name,
+    ) -> Result<Location, Error> {
+        let request = self.psp.spend(spend, change, (), psp_mint, amount)?;
+        let Ok(location) = self.spends.create(request.clone(), spi) else {
+            self.psp.cancel(&request.change);
+            self.psp.add(request.notes.into_iter().map(|spend| spend.note).collect());
+            return Err(Error::WrongRequest);
+        };
+        Ok(location)
     }
-    //called by pspclient::record_txid and pspclient::complete to discard completed purchases
+    //called by the wallet with AIR's answer for one PSP spend, once the SPI's answer is confirmed unblinds the change into the purse and drops the spend
+    pub async fn spend_response<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response, keyset: &MintKeyset,
+    ) -> Result<(), Error> {
+        self.spends.response(resolver, id, response, &mut self.psp, |_| *keyset).await
+    }
+    //called by pspwallet::response to discard completed purchases
     fn retire(&mut self) {
         self.purchases.retain(|purchase| !purchase.is_done());
     }
 }
 
-//any exchange request the wallet sends, lets an exchange record read its note requests to check which are still waiting
-pub trait Sent {
-    type Note: Note;
-    //called by exchange::waiting, getter for the noterequests inside a sent exchange request
-    fn requests(&self) -> &[NoteRequest<Self::Note>];
-}
-
-impl Sent for EspExchangeRequest {
-    type Note = EspNote;
-    fn requests(&self) -> &[NoteRequest<Self::Note>] {
-        &self.requests
-    }
-}
-
-impl Sent for FspExchangeRequest {
-    type Note = FspNote;
-    fn requests(&self) -> &[NoteRequest<Self::Note>] {
-        &self.requests
-    }
-}
-
-//wallet's record of one sent ESP or FSP exchange, the request sent and the notes paid in, dropped once every note is answered
-#[derive(Clone, Debug)]
-pub struct Exchange<R: Sent, P> {
-    request: R,
-    paid: Vec<P>,
-}
-
-impl<R: Sent, P> Exchange<R, P> {
-    pub(crate) fn new(request: R, paid: Vec<P>) -> Self {
-        Self { request, paid }
-    }
-    //called by the wallet, getter for the exact exchange request sent to the mint, so it can be resent if the reply is lost
-    pub fn request(&self) -> &R {
-        &self.request
-    }
-    //called by the wallet, getter for the notes paid into the exchange, burned or kept if accepted, returned to the purse if refused
-    pub fn paid(&self) -> &[P] {
-        &self.paid
-    }
-    //called by espclient::complete and fspclient::complete, returns true while any of the exchange's notes are still pending in the purse
-    fn waiting(&self, purse: &Purse<R::Note>) -> bool {
-        self.request
-            .requests()
-            .iter()
-            .any(|request| purse.pending().iter().any(|pending| pending.point() == request.point))
-    }
-}
-
-//wallet side, ESP purse plus pending exchanges, .exchange takes the PSP note out of the purse and builds the request
+//wallet side, ESP purse plus its exchange contracts, .exchange takes the PSP note out of the purse, builds the request and creates the contract
 #[derive(Debug, Default)]
-pub struct EspClient {
-    pub esp: Purse<EspNote>,
-    exchanges: Vec<Exchange<EspExchangeRequest, PspNote>>,
+pub struct EspWallet {
+    esp: Purse<EspNote>,
+    exchanges: WalletContracts<EspExchangeRequest>,
 }
 
-impl EspClient {
-    //called by the wallet, returns every ESP exchange still waiting on the ESP mint
-    pub fn exchanges(&self) -> &[Exchange<EspExchangeRequest, PspNote>] {
-        &self.exchanges
-    }
-    //called by the wallet to initiate a swap of PSP for ESP
+impl EspWallet {
+    //called by the wallet to initiate a swap of PSP for ESP, returns the exchange contract location to hand to the SPI
     pub fn exchange(
         &mut self, psp: &mut Purse<PspNote>, burn: &[WithdrawRequest<PspNote>], service: PublicKey,
-        issuer: PublicKey, amounts: &[Denomination],
-    ) -> Result<EspExchangeRequest, Error> {
+        issuer: PublicKey, amounts: &[Denomination], spi: Name,
+    ) -> Result<Location, Error> {
         let burned: Vec<_> = psp.take(burn)?.into_iter().map(|response| response.note).collect();
         let requests = self.esp.request(amounts, service, issuer);
         let mut exchange = EspExchangeRequest { service, burns: Vec::new(), requests };
         let digest = exchange.digest();
         exchange.burns = burned.iter().map(|note| PspBurn::new(note, &digest)).collect();
-        self.exchanges.push(Exchange::new(exchange.clone(), burned));
-        Ok(exchange)
+        if let Err(error) = exchange.check() {
+            self.esp.cancel(&exchange.requests);
+            psp.add(burned);
+            return Err(error);
+        }
+        let Ok(location) = self.exchanges.create(exchange.clone(), spi) else {
+            self.esp.cancel(&exchange.requests);
+            psp.add(burned);
+            return Err(Error::WrongRequest);
+        };
+        Ok(location)
     }
-    //called by the wallet when the mint's espexchangeresponse arrives, unblinds each answered note into the purse and drops exchanges with nothing left pending
-    pub fn complete(
-        &mut self, exchanged: EspExchangeResponse, keyset: impl Fn(Month) -> MintKeyset,
+    pub fn start(&mut self) -> HashMap<ContractKey, Request> {
+        let exchanges = self.exchanges.start().into_iter();
+        exchanges.map(|(id, start)| (ContractKey::Esp(id), start)).collect()
+    }
+    pub fn request(&mut self) -> HashMap<ContractKey, Request> {
+        let exchanges = self.exchanges.request().into_iter();
+        exchanges.map(|(id, request)| (ContractKey::Esp(id), request)).collect()
+    }
+    //called by the wallet with AIR's answer for one exchange, once the SPI's answer is confirmed unblinds the signed notes into the purse and drops the exchange
+    pub async fn response<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response,
+        keyset: impl Fn(Month) -> MintKeyset,
     ) -> Result<(), Error> {
-        self.esp.complete_all(exchanged.responses, keyset)?;
-        self.exchanges.retain(|exchange| exchange.waiting(&self.esp));
-        Ok(())
+        self.exchanges.response(resolver, id, response, &mut self.esp, keyset).await
     }
 }
 
-//wallet side FSP purse, .exchange takes the ESP note out of the purse and builds the request
+//wallet side, FSP purse plus its exchange contracts, .exchange takes the ESP note out of the purse, builds the request and creates the contract
 #[derive(Debug, Default)]
-pub struct FspClient {
-    pub fsp: Purse<FspNote>,
-    exchanges: Vec<Exchange<FspExchangeRequest, EspNote>>,
+pub struct FspWallet {
+    fsp: Purse<FspNote>,
+    exchanges: WalletContracts<FspExchangeRequest>,
+    spends: WalletContracts<SpendRequest<FspNote>>,
 }
 
-impl FspClient {
-    //called by the wallet, returns every FSP exchange still waiting on the FSP mint
-    pub fn exchanges(&self) -> &[Exchange<FspExchangeRequest, EspNote>] {
-        &self.exchanges
-    }
-    //called by the wallet to initiate a swap of ESP for FSP
+impl FspWallet {
+    //called by the wallet to initiate a swap of ESP for FSP, returns the exchange contract location to hand to the ASO
     pub fn exchange(
         &mut self, esp: &mut Purse<EspNote>, spend: &[WithdrawRequest<EspNote>],
-        service: PublicKey, amounts: &[Denomination],
-    ) -> Result<FspExchangeRequest, Error> {
+        service: PublicKey, amounts: &[Denomination], aso: Name,
+    ) -> Result<Location, Error> {
         let notes = esp.take(spend)?;
-        let paid: Vec<_> = notes.iter().map(|response| response.note.clone()).collect();
         let requests = self.fsp.request(amounts, (), service);
         let exchange = FspExchangeRequest { notes, requests };
-        self.exchanges.push(Exchange::new(exchange.clone(), paid));
-        Ok(exchange)
+        if let Err(error) = exchange.check(service) {
+            self.fsp.cancel(&exchange.requests);
+            esp.add(exchange.notes.into_iter().map(|spend| spend.note).collect());
+            return Err(error);
+        }
+        let Ok(location) = self.exchanges.create(exchange.clone(), aso) else {
+            self.fsp.cancel(&exchange.requests);
+            esp.add(exchange.notes.into_iter().map(|spend| spend.note).collect());
+            return Err(Error::WrongRequest);
+        };
+        Ok(location)
     }
-    //called by the wallet when the mint's fspexchangeresponse arrives, unblinds each answered note into the purse and drops exchanges with nothing left pending
-    pub fn complete(
-        &mut self, exchanged: FspExchangeResponse, keyset: &MintKeyset,
+    pub fn start(&mut self) -> HashMap<ContractKey, Request> {
+        let exchanges = self.exchanges.start().into_iter();
+        let exchanges = exchanges.map(|(id, start)| (ContractKey::Fsp(id), start));
+        let spends = self.spends.start().into_iter();
+        exchanges.chain(spends.map(|(id, start)| (ContractKey::FspSpend(id), start))).collect()
+    }
+    pub fn request(&mut self) -> HashMap<ContractKey, Request> {
+        let exchanges = self.exchanges.request().into_iter();
+        let exchanges = exchanges.map(|(id, request)| (ContractKey::Fsp(id), request));
+        let spends = self.spends.request().into_iter();
+        exchanges.chain(spends.map(|(id, request)| (ContractKey::FspSpend(id), request))).collect()
+    }
+    //called by the wallet with AIR's answer for one FSP exchange, once the ASO's answer is confirmed unblinds the signed notes into the purse and drops the exchange
+    pub async fn response<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response, keyset: &MintKeyset,
     ) -> Result<(), Error> {
-        self.fsp.complete_all(exchanged.responses, |_| *keyset)?;
-        self.exchanges.retain(|exchange| exchange.waiting(&self.fsp));
-        Ok(())
+        self.exchanges.response(resolver, id, response, &mut self.fsp, |_| *keyset).await
     }
-    //called by the wallet to pay a service with FSP
+    //called by the wallet to pay a service with FSP, creates the spend contract and returns its location to hand to the ASO
     pub fn spend(
         &mut self, spend: &[WithdrawRequest<FspNote>], service: PublicKey, amount: u64,
-        change: &[Denomination],
-    ) -> Result<SpendRequest<FspNote>, Error> {
-        self.fsp.spend(spend, change, (), service, amount)
+        change: &[Denomination], aso: Name,
+    ) -> Result<Location, Error> {
+        let request = self.fsp.spend(spend, change, (), service, amount)?;
+        let Ok(location) = self.spends.create(request.clone(), aso) else {
+            self.fsp.cancel(&request.change);
+            self.fsp.add(request.notes.into_iter().map(|spend| spend.note).collect());
+            return Err(Error::WrongRequest);
+        };
+        Ok(location)
+    }
+    //called by the wallet with AIR's answer for one FSP spend, once the ASO's answer is confirmed unblinds the change into the purse and drops the spend
+    pub async fn spend_response<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response, keyset: &MintKeyset,
+    ) -> Result<(), Error> {
+        self.spends.response(resolver, id, response, &mut self.fsp, |_| *keyset).await
     }
 }

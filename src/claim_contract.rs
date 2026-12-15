@@ -1,7 +1,16 @@
-use air::{Contract, Id, Location, Metadata, Name};
+use air::names::secp256k1::SecretKey;
+use air::{Contract, Id, Instance, Location, Metadata, Name, Request};
+use serde::{Deserialize, Serialize};
+
+use std::collections::HashMap;
+use std::fmt::Debug;
+use std::hash::Hash;
 
 use crate::bdhke::Denomination;
-use crate::note::{NoteRequest, NoteResponse, PspNote};
+use crate::esp::{EspExchangeRequest, EspReplaceRequest};
+use crate::fsp::FspExchangeRequest;
+use crate::mint::SpendRequest;
+use crate::note::{EspNote, FspNote, Note, NoteRequest, NoteResponse, PspNote};
 
 //only the claim owner may post requests, only the SPI may post responses
 #[derive(Clone, Debug, Hash, serde::Serialize, serde::Deserialize)]
@@ -63,14 +72,130 @@ impl Contract for ClaimContract {
 impl ClaimContract {
     //called by psp mint or wallet to derive contract address before writing or reading
     pub fn location(
-        key: air::names::secp256k1::SecretKey, txid: [u8; 32], claim_name: Name,
+        txid: [u8; 32], claim_name: Name,
     ) -> Location {
         Location {
             server: Name::orange_me(),
-            key,
+            key: SecretKey::from_array(*Id::hash(&(txid, claim_name))).unwrap(),
             contract: ClaimContract::id(),
             instance: Id::hash(&(txid, claim_name)),
         }
+    }
+    pub fn state(&self) -> &ClaimState {
+        &self.state
+    }
+    //called by spi::response to get purchase txid
+    pub fn txid(&self) -> [u8; 32] {
+        self.txid
+    }
+}
+
+//returns the state of an fsp or esp exchange, esp replace or psp or fsp spend contract
+#[derive(Clone, Debug, Hash, Serialize, Deserialize)]
+#[serde(bound = "X: Sent")]
+pub enum ExchangeState<X: Sent> {
+    Requested(X),
+    Answered(Vec<NoteResponse<X::Note>>),
+}
+
+//AIR contract that carries an fsp or esp exchange, an esp replace or a psp or fsp spend
+#[derive(Clone, Debug, Hash, Serialize, Deserialize)]
+#[serde(bound = "X: Sent")]
+pub struct ExchangeContract<X: Sent> {
+    server: Name,
+    state: ExchangeState<X>,
+}
+
+//any request sent over an exchange contract (exchange, replace or spend), names its note type and its fixed contract id
+pub trait Sent:
+    Serialize + for<'a> Deserialize<'a> + Hash + Clone + Debug + Send + Sync + 'static
+{
+    type Note: Note<ResponseTerms: Serialize + for<'a> Deserialize<'a> + Send + Sync> + Hash;
+    //fixed contract id for an exchange request type
+    fn id() -> Id;
+}
+
+impl Sent for EspExchangeRequest {
+    type Note = EspNote;
+    fn id() -> Id {
+        Id::hash("mint/esp-exchange-contract/v1")
+    }
+}
+
+impl Sent for FspExchangeRequest {
+    type Note = FspNote;
+    fn id() -> Id {
+        Id::hash("mint/fsp-exchange-contract/v1")
+    }
+}
+
+impl Sent for EspReplaceRequest {
+    type Note = EspNote;
+    fn id() -> Id {
+        Id::hash("mint/esp-replace-contract/v1")
+    }
+}
+
+impl Sent for SpendRequest<PspNote> {
+    type Note = PspNote;
+    fn id() -> Id {
+        Id::hash("mint/psp-spend-contract/v1")
+    }
+}
+
+impl Sent for SpendRequest<FspNote> {
+    type Note = FspNote;
+    fn id() -> Id {
+        Id::hash("mint/fsp-spend-contract/v1")
+    }
+}
+
+impl<X: Sent> Contract for ExchangeContract<X> {
+    type Message = ExchangeState<X>;
+    type Init = (Name, X);
+    type Result = Result<Option<Vec<NoteResponse<X::Note>>>, ()>;
+    //contract type's fixed ID
+    fn id() -> Id {
+        X::id()
+    }
+    //starts a contract with the server's air name and the wallet's request
+    fn init(init: Self::Init, _: Metadata) -> Self {
+        ExchangeContract { server: init.0, state: ExchangeState::Requested(init.1) }
+    }
+    //moves requested to answered after server signs it, returns response to wallet
+    fn apply(&mut self, message: Self::Message, metadata: Metadata) -> Self::Result {
+        let result = match (&self.state, &message) {
+            (ExchangeState::Requested(_), ExchangeState::Answered(responses))
+                if metadata.signer == self.server =>
+            {
+                Some(responses.clone())
+            }
+            _ => return Err(()),
+        };
+        self.state = message;
+        Ok(result)
+    }
+}
+
+impl<X: Sent> ExchangeContract<X> {
+    //get an exchange's current state
+    pub fn state(&self) -> &ExchangeState<X> {
+        &self.state
+    }
+}
+
+//called by the spi and wallets to read contracts by start or by key if pending
+pub trait Instances<K> {
+    fn start(&mut self) -> HashMap<K, Request>;
+    fn request(&mut self) -> HashMap<K, Request>;
+}
+
+impl<K: Copy + Eq + Hash, C: Contract> Instances<K> for HashMap<K, Instance<C>> {
+    fn start(&mut self) -> HashMap<K, Request> {
+        self.iter_mut().map(|(key, instance)| (*key, instance.start())).collect()
+    }
+    fn request(&mut self) -> HashMap<K, Request> {
+        self.iter_mut().filter_map(|(key, instance)| Some((*key, instance.request()?))).collect()
     }
 }
 

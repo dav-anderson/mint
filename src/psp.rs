@@ -1,10 +1,10 @@
+use air::Name;
 use secp256k1::ellswift::ElligatorSwift;
 use secp256k1::schnorr::Signature;
-use secp256k1::{Keypair, PublicKey, SECP256K1, SecretKey};
-use sha2::{Digest, Sha256};
+use secp256k1::{PublicKey, SECP256K1, SecretKey};
 
 use crate::bdhke::{Denomination, SecretKeyset};
-use crate::mint::{Mint, SpendRequest, SpendResponse};
+use crate::mint::{Mint, SpendRequest};
 use crate::note::{Error, Note, NoteRequest, NoteResponse, PspNote, ReplaceRequest};
 
 const MAX_AGE_SECS: u64 = 120;
@@ -54,86 +54,25 @@ impl BtcPrices {
 pub struct PspPurchaseRequest(pub Vec<u8>);
 
 impl PspPurchaseRequest {
-    pub fn new(psp_mint: &PublicKey, claim: &PublicKey) -> Self {
+    pub fn new(psp_mint: &PublicKey, purchase_key: Name) -> Self {
         let psp_mint =
             air::PublicKey::from_array(ElligatorSwift::from_pubkey(*psp_mint).to_array());
-        Self(psp_mint.encrypt(claim.serialize().to_vec()))
+        let purchase_key: PublicKey = purchase_key.to_string().parse().unwrap();
+        Self(psp_mint.encrypt(purchase_key.serialize().to_vec()))
     }
     //mint opens the payload and decrypts to learn the claim identity
-    pub fn open(&self, psp_secret: &SecretKey) -> Result<PublicKey, Error> {
+    pub fn open(&self, psp_secret: &SecretKey) -> Result<Name, Error> {
         let psp_secret = air::names::secp256k1::SecretKey::from_array(psp_secret.secret_bytes())
             .expect("a secp256k1 secret key is a valid AIR secret key");
-        let claim = psp_secret.decrypt(self.0.clone()).map_err(|_| Error::InvalidPayload)?;
-        PublicKey::from_slice(&claim).map_err(|_| Error::InvalidPayload)
+        let purchase_key = psp_secret.decrypt(self.0.clone()).map_err(|_| Error::InvalidPayload)?;
+        let purchase_key =
+            PublicKey::from_slice(&purchase_key).map_err(|_| Error::InvalidPayload)?;
+        Ok(purchase_key.to_string().parse().unwrap())
     }
-}
-
-//mint's answer to a Bitcoin Payment, response is indexed by Bitcoin txid and contains a list of unclaimed notes
-//the wallet splits each into denominations and answers with a claim request
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PspPurchaseResponse {
-    pub txid: [u8; 32],
-    pub notes: Vec<UnclaimedNote>,
-}
-
-//one amount the mint owes on a given txid, the right to claim psp notes
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UnclaimedNote {
-    pub id: u32,
-    pub amount: u64,
-}
-
-impl UnclaimedNote {
-    //called by wallet and psp mint, makes one 32-byte SHA-256 hash from a fixed tag, `mint/psp-claim/v3`, followed by:
-    //txid, unclaimed note's id, psp mint key, amount owed, each blinded note request's digest
-    fn digest(
-        &self, txid: [u8; 32], issuer: &PublicKey, requests: &[NoteRequest<PspNote>],
-    ) -> [u8; 32] {
-        NoteRequest::digest_all(
-            Sha256::new()
-                .chain_update(b"mint/psp-claim/v3")
-                .chain_update(txid)
-                .chain_update(self.id.to_be_bytes())
-                .chain_update(issuer.serialize())
-                .chain_update(self.amount.to_be_bytes()),
-            requests,
-        )
-        .finalize()
-        .into()
-    }
-}
-
-//wallet's blinded note request for one unclaimed note, signed by the claim key
-//the mint receives this from the wallet, checks the signature, the issuer, and the amounts add up to what is owed, then signs
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PspClaimRequest {
-    pub txid: [u8; 32],
-    pub id: u32,
-    pub requests: Vec<NoteRequest<PspNote>>,
-    pub signature: Signature,
-}
-
-impl PspClaimRequest {
-    pub fn new(
-        txid: [u8; 32], note: &UnclaimedNote, issuer: &PublicKey,
-        requests: Vec<NoteRequest<PspNote>>, claim: &SecretKey,
-    ) -> Self {
-        let keypair = Keypair::from_secret_key(SECP256K1, claim);
-        let signature = SECP256K1.sign_schnorr(&note.digest(txid, issuer, &requests), &keypair);
-        Self { txid, id: note.id, requests, signature }
-    }
-}
-
-//mint's signed note response for a claim, wallet uses to complete a pending note and then add completed note to purse
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PspClaimResponse {
-    pub txid: [u8; 32],
-    pub id: u32,
-    pub responses: Vec<NoteResponse<PspNote>>,
 }
 
 //for spending a psp note (paying for services with SPI or exchanging PSP -> ESP)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct PspBurn {
     pub amount: Denomination,
     pub issuer: PublicKey,
@@ -196,71 +135,64 @@ impl Psp {
     pub fn replace(
         &mut self, replace: &ReplaceRequest<PspNote>, keys: &SecretKeyset,
     ) -> Result<NoteResponse<PspNote>, Error> {
-        self.mint.replace(replace, keys)
+        self.mint
+            .replace(std::slice::from_ref(replace), std::slice::from_ref(keys))?
+            .pop()
+            .ok_or(Error::InvalidProof)
     }
     //handles an incoming spendrequest, checks a user's payment and signs their change
     pub fn process_spend(
         &mut self, request: &SpendRequest<PspNote>, keys: &SecretKeyset,
-    ) -> Result<SpendResponse<PspNote>, Error> {
+    ) -> Result<Vec<NoteResponse<PspNote>>, Error> {
         self.mint.process_spend(request, keys, ())
     }
     //called by the SPI's psp mint after receiving a Bitcoin payment, creates a psppurchaseresponse
     pub fn receive(
         &mut self, payload: &PspPurchaseRequest, txid: [u8; 32], sats: u64, now: u64,
-    ) -> Result<PspPurchaseResponse, Error> {
+    ) -> Result<([u8; 32], Name, Vec<Denomination>), Error> {
         if self.processed.contains(&txid) {
             return Err(Error::WrongTxid);
         }
         let cents = self.cents(sats)?;
         self.processed.push(txid);
-        let key = payload.open(&self.secret);
-        let owed = key.is_ok() && cents >= MIN_PURCHASE_CENTS;
-        let notes =
-            if owed { vec![UnclaimedNote { id: 0, amount: cents / 10 }] } else { Vec::new() };
-        let purchase = PspPurchaseResponse { txid, notes };
+        let purchase_key = payload.open(&self.secret);
+        let owed = purchase_key.is_ok() && cents >= MIN_PURCHASE_CENTS;
         self.claims.push(Claim {
-            key: key.as_ref().ok().copied(),
-            purchase: purchase.clone(),
+            txid,
+            amount: cents / 10,
             status: if owed { ClaimStatus::Unclaimed } else { ClaimStatus::Kept(now) },
             last_chance: false,
             open_until: now.saturating_add(CLAIM_WINDOW_SECS),
             kept_cents: cents % 10,
         });
-        key?;
+        let purchase_key = purchase_key?;
         if !owed {
             return Err(Error::BelowMinimum);
         }
-        Ok(purchase)
+        Ok((txid, purchase_key, Denomination::split(cents / 10)))
     }
     //called by the psp mint, handling a pspclaimrequest built by the users wallet, this is where psp notes are issued
     pub fn sign_claim(
-        &mut self, claim: &PspClaimRequest, keys: &SecretKeyset, now: u64,
-    ) -> Result<PspClaimResponse, Error> {
-        let (batch, note) = self.find(claim.txid, claim.id)?;
-        let entry = &self.claims[batch];
+        &mut self, txid: [u8; 32], requests: &[NoteRequest<PspNote>], keys: &SecretKeyset, now: u64,
+    ) -> Result<Vec<NoteResponse<PspNote>>, Error> {
+        let index =
+            self.claims.iter().position(|claim| claim.txid == txid).ok_or(Error::WrongTxid)?;
+        let entry = &self.claims[index];
         if entry.status != ClaimStatus::Unclaimed {
             return Err(Error::WrongTxid);
         }
         if now > entry.open_until {
             return Err(Error::ClaimExpired);
         }
-        let unclaimed = entry.purchase.notes[note];
-        SECP256K1
-            .verify_schnorr(
-                &claim.signature,
-                &unclaimed.digest(claim.txid, &self.mint.issuer, &claim.requests),
-                &entry.key.ok_or(Error::InvalidClaim)?.x_only_public_key().0,
-            )
-            .map_err(|_| Error::InvalidClaim)?;
-        let signed = NoteRequest::check_total(&claim.requests, u128::from(unclaimed.amount))
-            .and_then(|()| self.mint.sign(&claim.requests, keys, ()));
-        let entry = &mut self.claims[batch];
+        let signed = NoteRequest::check_total(requests, u128::from(entry.amount))
+            .and_then(|()| self.mint.sign(requests, keys, ()));
+        let entry = &mut self.claims[index];
         match (&signed, entry.last_chance) {
             (Ok(_), _) => entry.status = ClaimStatus::Claimed(now),
             (Err(_), false) => entry.last_chance = true,
             (Err(_), true) => entry.status = ClaimStatus::Kept(now),
         }
-        Ok(PspClaimResponse { txid: claim.txid, id: claim.id, responses: signed? })
+        signed
     }
     //called by the SPI's psp mint, on some schedule as housekeeping, marks any unclaimed pspclaims that have expired as expired
     pub fn expire(&mut self, now: u64) {
@@ -292,21 +224,6 @@ impl Psp {
             .verify_schnorr(&burn.spend_signature, digest, &burn.public_key.x_only_public_key().0)
             .map_err(|_| Error::InvalidSignature)
     }
-    //called by psp mint within .sign_claim() as the first step of handling a claim, finds a claim that matches a txid and unclaimed note
-    fn find(&self, txid: [u8; 32], id: u32) -> Result<(usize, usize), Error> {
-        let batch = self
-            .claims
-            .iter()
-            .position(|claim| claim.purchase.txid == txid)
-            .ok_or(Error::WrongTxid)?;
-        let note = self.claims[batch]
-            .purchase
-            .notes
-            .iter()
-            .position(|note| note.id == id)
-            .ok_or(Error::WrongTxid)?;
-        Ok((batch, note))
-    }
     //called by psp mint within receive, turns sats into a dollar value
     fn cents(&self, sats: u64) -> Result<u64, Error> {
         let rate = self.rate.ok_or(Error::NoRate)?;
@@ -317,8 +234,8 @@ impl Psp {
 //an entry on psp mint's claim list , receive creates a claim, .sign_claim and .expire() update it, and find looks it up
 #[derive(Debug)]
 pub struct Claim {
-    key: Option<PublicKey>,
-    purchase: PspPurchaseResponse,
+    txid: [u8; 32],
+    amount: u64,
     status: ClaimStatus,
     last_chance: bool,
     open_until: u64,

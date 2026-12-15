@@ -11,8 +11,8 @@ const ESP_PER_PSP: u128 = 100_000_000_000;
 
 //request from a wallet to exchange PSP for ESP at the mint
 //SPI checks that the burned amount times ESP_PER_PSP matches the requested amount, every request names the service
-//signs with that service's keyset for the current month, then burns the PSP and then returns the ESP
-#[derive(Clone, Debug, PartialEq, Eq)]
+//signs with that service's keyset for the current month, then burns the PSP and posts the ESP to the exchange contract
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct EspExchangeRequest {
     pub service: PublicKey,
     pub burns: Vec<PspBurn>,
@@ -33,13 +33,21 @@ impl EspExchangeRequest {
         .finalize()
         .into()
     }
+    //called by the wallet before creating the exchange contract and by Esp::exchange, checks the burned PSP matches the requested ESP at exchange rate and that every request names the service
+    pub fn check(&self) -> Result<(), Error> {
+        let burned: u128 = self.burns.iter().map(|burn| u128::from(burn.amount.units())).sum();
+        NoteRequest::check_total(&self.requests, burned * ESP_PER_PSP)?;
+        if self.requests.iter().any(|request| request.terms != self.service) {
+            return Err(Error::WrongRequest);
+        }
+        Ok(())
+    }
 }
 
-//mint response to PSP/ESP exchange request, contains the signed responses, wallet looks up maturity month keyset,
-//wallet completes its pending ESP notes with the month keyset, and then burns its PSP and adds ESP to its purse
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EspExchangeResponse {
-    pub responses: Vec<NoteResponse<EspNote>>,
+//the ASO's batch of ESP replace requests, sent to the SPI in a replace contract during an FSP exchange, all or nothing
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct EspReplaceRequest {
+    pub replaces: Vec<ReplaceRequest<EspNote>>,
 }
 
 //ESP mint, master secret from which every key is derived and shared mint struct that tracks issued and spent notes
@@ -57,24 +65,24 @@ impl Esp {
     pub fn keyset(&self, service: PublicKey, month: Month) -> MintKeyset {
         self.keys(service, month).keyset()
     }
-    //called by the ESP mint, through Spi::exchange, after a wallet requests to exchange PSP for ESP
+    //called by the ESP mint, through Spi::response, after a wallet's exchange contract requests PSP for ESP
     pub fn exchange(
         &self, exchange: &EspExchangeRequest, now: u64,
-    ) -> Result<EspExchangeResponse, Error> {
-        let burned: u128 = exchange.burns.iter().map(|burn| u128::from(burn.amount.units())).sum();
-        NoteRequest::check_total(&exchange.requests, burned * ESP_PER_PSP)?;
-        if exchange.requests.iter().any(|request| request.terms != exchange.service) {
-            return Err(Error::WrongRequest);
-        }
+    ) -> Result<Vec<NoteResponse<EspNote>>, Error> {
+        exchange.check()?;
         let month = Month::new(now);
         let keys = self.keys(exchange.service, month);
-        Ok(EspExchangeResponse { responses: self.mint.sign(&exchange.requests, &keys, month)? })
+        self.mint.sign(&exchange.requests, &keys, month)
     }
-    //called by the ESP mint when handling a replacerequest from a wallet, used when swapping old notes for new notes to prevent double spend
+    //called by the ESP mint through Spi::response, swaps an ASO's batch of ESP notes all or nothing
     pub fn replace(
-        &mut self, replace: &ReplaceRequest<EspNote>,
-    ) -> Result<NoteResponse<EspNote>, Error> {
-        self.mint.replace(replace, &self.keys(replace.request.terms, replace.issued))
+        &mut self, replaces: &[ReplaceRequest<EspNote>],
+    ) -> Result<Vec<NoteResponse<EspNote>>, Error> {
+        let keys: Vec<_> = replaces
+            .iter()
+            .map(|replace| self.keys(replace.request.terms, replace.issued))
+            .collect();
+        self.mint.replace(replaces, &keys)
     }
     //called by ESP mint, whenever it needs secret keys for a particular issue month and service ID
     fn keys(&self, service: PublicKey, month: Month) -> SecretKeyset {

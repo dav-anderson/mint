@@ -3,17 +3,16 @@ use secp256k1::{PublicKey, SECP256K1};
 use crate::bdhke::SecretKeyset;
 use crate::note::{Error, Note, NoteRequest, NoteResponse, ReplaceRequest, WithdrawResponse};
 
-//users wallet builds this in purse::spend, through pspclient::spend or fspclient::spend, and sends it to the mint which handles it in mint::process_spend
-#[derive(Clone, Debug, PartialEq, Eq)]
+//users wallet builds this in purse::spend, through pspwallet::spend or fspwallet::spend, and sends it in a spend contract, the mint handles it in mint::process_spend and posts the change
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(bound(serialize = "N: serde::Serialize, N::RequestTerms: serde::Serialize"))]
+#[serde(bound(
+    deserialize = "N: serde::Deserialize<'de>, N::RequestTerms: serde::Deserialize<'de>"
+))]
 pub struct SpendRequest<N: Note> {
     pub notes: Vec<WithdrawResponse<N>>,
     pub change: Vec<NoteRequest<N>>,
     pub amount: u64,
-}
-//the mint builds this at the end of mint::process_spend and sends it back to the users wallet
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpendResponse<N: Note> {
-    pub responses: Vec<NoteResponse<N>>,
 }
 
 //a list of spent notes kept by all 3 mints
@@ -66,7 +65,7 @@ impl Mint {
     //handles an incoming spendrequest, checks a user's payment and signs their change
     pub fn process_spend<N: Note>(
         &mut self, request: &SpendRequest<N>, keys: &SecretKeyset, terms: N::ResponseTerms,
-    ) -> Result<SpendResponse<N>, Error> {
+    ) -> Result<Vec<NoteResponse<N>>, Error> {
         let notes: Vec<_> = request.notes.iter().map(|spend| spend.note.base()).collect();
         let spent: u128 = notes.iter().map(|note| u128::from(note.amount().units())).sum();
         let paid = spent.checked_sub(u128::from(request.amount)).ok_or(Error::WrongAmount)?;
@@ -85,17 +84,24 @@ impl Mint {
         let public_keys: Vec<_> = notes.iter().map(|note| note.public_key()).collect();
         self.spent.check(&public_keys)?;
         self.spent.record(public_keys);
-        let responses = self.sign(&request.change, keys, terms)?;
-        Ok(SpendResponse { responses })
+        self.sign(&request.change, keys, terms)
     }
-    //swaps an old note for a new note as a shared double spend safe swap, old note is marked spent once new note is signed
+    //swaps a batch of old notes for new notes all or nothing, every note is checked and signed before any is marked spent
     pub fn replace<N: Note>(
-        &mut self, replace: &ReplaceRequest<N>, keys: &SecretKeyset,
-    ) -> Result<NoteResponse<N>, Error> {
-        let public_key = replace.spend_secret.public_key(SECP256K1);
-        self.spent.check(&[public_key])?;
-        let response = replace.complete(keys)?;
-        self.spent.record([public_key]);
-        Ok(response)
+        &mut self, replaces: &[ReplaceRequest<N>], keys: &[SecretKeyset],
+    ) -> Result<Vec<NoteResponse<N>>, Error> {
+        if replaces.len() != keys.len() {
+            return Err(Error::WrongRequest);
+        }
+        let public_keys: Vec<_> =
+            replaces.iter().map(|replace| replace.spend_secret.public_key(SECP256K1)).collect();
+        self.spent.check(&public_keys)?;
+        let responses = replaces
+            .iter()
+            .zip(keys)
+            .map(|(replace, keys)| replace.complete(keys))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.spent.record(public_keys);
+        Ok(responses)
     }
 }

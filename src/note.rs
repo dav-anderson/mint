@@ -37,21 +37,21 @@ pub struct WithdrawRequest<N: Note> {
 }
 
 //the note taken out of the purse, handed to another party, who swaps it at the mint via accept_spend
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct WithdrawResponse<N: Note> {
     pub note: N,
 }
 
 //primary service points
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct PspNote(BaseNote);
 
 //fast service points
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FspNote(BaseNote);
 
 //encumbered service points
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct EspNote {
     base: BaseNote,
     service: PublicKey,
@@ -228,12 +228,19 @@ impl<N: Note> NoteResponse<N> {
 }
 
 //shared note structure between all 3 kinds of notes
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BaseNote {
     amount: Denomination,
     issuer: PublicKey,
     signature: PublicKey,
     spend_secret: SecretKey,
+}
+
+//hashes every field including the spend secret's bytes, so AIR's signature over a message covers the whole note
+impl Hash for BaseNote {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self.amount, self.issuer, self.signature, self.spend_secret.secret_bytes()).hash(state);
+    }
 }
 
 impl BaseNote {
@@ -275,13 +282,25 @@ impl BaseNote {
 }
 
 //wallet sends replacement request to mint to swap one note for a fresh note with otherwise identical parameters
-//the mint checks the old note is valid and not spent, marks it spent, signs the new note and answers with a NoteResponse
-#[derive(Clone, Debug, PartialEq, Eq)]
+//the mint checks every old note is valid and not spent, signs the new notes, then marks them all spent and answers with a NoteResponse for each
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(bound(
+    serialize = "N::RequestTerms: serde::Serialize, N::ResponseTerms: serde::Serialize"
+))]
+#[serde(bound(
+    deserialize = "N::RequestTerms: serde::Deserialize<'de>, N::ResponseTerms: serde::Deserialize<'de>"
+))]
 pub struct ReplaceRequest<N: Note> {
     pub request: NoteRequest<N>,
     pub issued: N::ResponseTerms,
     pub signature: PublicKey,
     pub spend_secret: SecretKey,
+}
+
+impl<N: Note> Hash for ReplaceRequest<N> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (&self.request, self.issued, self.signature, self.spend_secret.secret_bytes()).hash(state);
+    }
 }
 
 impl<N: Note> ReplaceRequest<N> {
@@ -407,7 +426,12 @@ impl<N: Note> Purse<N> {
         self.pending.extend(pending);
         requests
     }
-    //called by pspclient::spend and fspclient::spend, takes the notes out of the purse, builds the change requests and returns the spendrequest
+    //called by the wallet when an exchange fails before its contract exists, drops the pending notes made for that exchange's requests
+    pub fn cancel(&mut self, requests: &[NoteRequest<N>]) {
+        self.pending
+            .retain(|pending| !requests.iter().any(|request| request.point == pending.point()))
+    }
+    //called by pspwallet::spend and fspwallet::spend, takes the notes out of the purse, builds the change requests and returns the spendrequest
     pub fn spend(
         &mut self, spend: &[WithdrawRequest<N>], change: &[Denomination], terms: N::RequestTerms,
         issuer: PublicKey, amount: u64,
@@ -443,7 +467,7 @@ impl<N: Note> Purse<N> {
 }
 
 //issue month of an ESP note; with the service, it picks the signing keyset. Maturity is 25 months after issue
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Month(pub u64);
 
 impl Month {

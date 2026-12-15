@@ -9,6 +9,7 @@ license = "MIT"
 [dependencies]
 secp256k1 = { version = "0.30", default-features = false, features = ["global-context", "rand", "serde"] }
 sha2 = "0.10"
+bitcoin = "0.32"
 rand = "0.8.5"
 air = { git = "https://github.com/ramp-stack/air", rev = "7a4408c" }
 serde = { version = "1", features = ["derive"] }
