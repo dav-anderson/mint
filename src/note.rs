@@ -6,7 +6,7 @@ use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 
 use crate::bdhke::{BlindedMessage, BlindedSignature, Denomination, MintKeyset, SecretKeyset};
-use crate::mint::SpendRequest;
+use crate::mint::{SpendRequest, Year};
 
 //global error types
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +26,8 @@ pub enum Error {
     TooFewPrices,
     PricesDisagree,
     Spent,
+    Retired,
+    Unknown,
 }
 
 //a request made by a wallet to its purse for a specific note
@@ -160,14 +162,16 @@ impl<N: Note> Hash for NoteRequest<N> {
 
 impl<N: Note> NoteRequest<N> {
     //called by a mint after it issues a note
-    fn complete(&self, keys: &SecretKeyset, terms: N::ResponseTerms) -> NoteResponse<N> {
-        NoteResponse::new(self, keys, terms)
+    fn complete(
+        &self, keys: &SecretKeyset, year: Year, terms: N::ResponseTerms,
+    ) -> NoteResponse<N> {
+        NoteResponse::new(self, keys, year, terms)
     }
     //called by mint through mint::sign after a batch of requests has passed the issuer check
     pub fn complete_all(
-        requests: &[Self], keys: &SecretKeyset, terms: N::ResponseTerms,
+        requests: &[Self], keys: &SecretKeyset, year: Year, terms: N::ResponseTerms,
     ) -> Vec<NoteResponse<N>> {
-        requests.iter().map(|request| request.complete(keys, terms)).collect()
+        requests.iter().map(|request| request.complete(keys, year, terms)).collect()
     }
     //called by wallets and the mints, makes a 32-byte SHA-256 hash of one note request from amount, type, issuer key, and blind point
     //allows a signature over a whole request commit to every note inside, preventing anything from being changed
@@ -206,18 +210,26 @@ impl<N: Note> NoteRequest<N> {
 pub struct NoteResponse<N: Note> {
     pub point: PublicKey,
     pub signature: BlindedSignature,
+    pub year: Year,
     pub terms: N::ResponseTerms,
 }
 
 impl<N: Note> Hash for NoteResponse<N> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        (self.point, self.signature, self.terms).hash(state);
+        (self.point, self.signature, self.year, self.terms).hash(state);
     }
 }
 
 impl<N: Note> NoteResponse<N> {
-    fn new(request: &NoteRequest<N>, keys: &SecretKeyset, terms: N::ResponseTerms) -> Self {
-        Self { point: request.point, signature: keys.sign(request.amount, &request.point), terms }
+    fn new(
+        request: &NoteRequest<N>, keys: &SecretKeyset, year: Year, terms: N::ResponseTerms,
+    ) -> Self {
+        Self {
+            point: request.point,
+            signature: keys.sign(request.amount, &request.point),
+            year,
+            terms,
+        }
     }
     //called by the wallet through pendingnote::response, checks the response matches the requests blind point and
     //checks that the blinded signature verifies against the published key
@@ -232,6 +244,7 @@ impl<N: Note> NoteResponse<N> {
 pub struct BaseNote {
     amount: Denomination,
     issuer: PublicKey,
+    year: Year,
     signature: PublicKey,
     spend_secret: SecretKey,
 }
@@ -239,15 +252,17 @@ pub struct BaseNote {
 //hashes every field including the spend secret's bytes, so AIR's signature over a message covers the whole note
 impl Hash for BaseNote {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        (self.amount, self.issuer, self.signature, self.spend_secret.secret_bytes()).hash(state);
+        (self.amount, self.issuer, self.year, self.signature, self.spend_secret.secret_bytes())
+            .hash(state);
     }
 }
 
 impl BaseNote {
     pub(crate) fn new(
-        amount: Denomination, issuer: PublicKey, signature: PublicKey, spend_secret: SecretKey,
+        amount: Denomination, issuer: PublicKey, year: Year, signature: PublicKey,
+        spend_secret: SecretKey,
     ) -> Self {
-        Self { amount, issuer, signature, spend_secret }
+        Self { amount, issuer, year, signature, spend_secret }
     }
 
     pub fn amount(&self) -> Denomination {
@@ -255,6 +270,9 @@ impl BaseNote {
     }
     pub fn issuer(&self) -> PublicKey {
         self.issuer
+    }
+    pub fn year(&self) -> Year {
+        self.year
     }
     pub fn signature(&self) -> PublicKey {
         self.signature
@@ -274,6 +292,7 @@ impl BaseNote {
     ) -> ReplaceRequest<N> {
         ReplaceRequest {
             request,
+            year: self.year,
             issued,
             signature: self.signature,
             spend_secret: self.spend_secret,
@@ -292,6 +311,7 @@ impl BaseNote {
 ))]
 pub struct ReplaceRequest<N: Note> {
     pub request: NoteRequest<N>,
+    pub year: Year,
     pub issued: N::ResponseTerms,
     pub signature: PublicKey,
     pub spend_secret: SecretKey,
@@ -299,18 +319,21 @@ pub struct ReplaceRequest<N: Note> {
 
 impl<N: Note> Hash for ReplaceRequest<N> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        (&self.request, self.issued, self.signature, self.spend_secret.secret_bytes()).hash(state);
+        (&self.request, self.year, self.issued, self.signature, self.spend_secret.secret_bytes())
+            .hash(state);
     }
 }
 
 impl<N: Note> ReplaceRequest<N> {
     //called by a mint after the spent note check, checks old note against amount against requested amount
-    pub fn complete(&self, keys: &SecretKeyset) -> Result<NoteResponse<N>, Error> {
+    pub fn complete(
+        &self, verify_keys: &SecretKeyset, sign_keys: &SecretKeyset, year: Year,
+    ) -> Result<NoteResponse<N>, Error> {
         let public_key = self.spend_secret.public_key(SECP256K1);
-        if !keys.verify(self.request.amount, self.signature, &public_key) {
+        if !verify_keys.verify(self.request.amount, self.signature, &public_key) {
             return Err(Error::InvalidSignature);
         }
-        Ok(self.request.complete(keys, self.issued))
+        Ok(self.request.complete(sign_keys, year, self.issued))
     }
 }
 
@@ -351,7 +374,8 @@ impl<N: Note> PendingNote<N> {
         }
         let signature =
             self.blinded_message.unblind(&response.signature.signature, &keyset.key(self.amount));
-        let base = BaseNote::new(self.amount, self.issuer, signature, self.spend_secret);
+        let base =
+            BaseNote::new(self.amount, self.issuer, response.year, signature, self.spend_secret);
         Ok(N::new(base, self.terms, response.terms))
     }
 }
@@ -444,11 +468,12 @@ impl<N: Note> Purse<N> {
     pub fn complete(
         &mut self, response: NoteResponse<N>, keyset: &MintKeyset,
     ) -> Result<(), Error> {
-        self.complete_all(vec![response], |_| *keyset)
+        self.complete_all(vec![response], |_, _| Ok(*keyset))
     }
     //matches each response to a pendingnote by blind point and turns it into a settled note, all or nothing
     pub fn complete_all(
-        &mut self, responses: Vec<NoteResponse<N>>, keyset: impl Fn(N::ResponseTerms) -> MintKeyset,
+        &mut self, responses: Vec<NoteResponse<N>>,
+        keyset: impl Fn(Year, N::ResponseTerms) -> Result<MintKeyset, Error>,
     ) -> Result<(), Error> {
         let mut pending = self.pending.clone();
         let mut notes = Vec::new();
@@ -457,7 +482,7 @@ impl<N: Note> Purse<N> {
                 .iter()
                 .position(|note| note.point() == response.point)
                 .ok_or(Error::InvalidProof)?;
-            let keyset = keyset(response.terms);
+            let keyset = keyset(response.year, response.terms)?;
             notes.push(pending.remove(index).response(response, &keyset)?);
         }
         self.pending = pending;

@@ -2,7 +2,6 @@ use air::{Contract, Id, Instance, Location, Request, Resolver, Response, Secret}
 
 use std::collections::HashMap;
 
-use crate::bdhke::SecretKeyset;
 use crate::claim_contract::{
     ClaimContract, ClaimState, ExchangeContract, ExchangeState, Instances,
 };
@@ -102,8 +101,7 @@ impl Spi {
     }
     //called by the SPI with AIR's answer for one contract, signs a requested PSP claim, or signs a requested ESP exchange, burns the PSP and posts the answer in the same step, or swaps a requested ESP replace batch and posts the answer in the same step, or checks a requested PSP spend and posts the signed change in the same step
     pub async fn response<R: Resolver>(
-        &mut self, resolver: &mut R, key: ContractKey, response: Response, psp_keys: &SecretKeyset,
-        now: u64,
+        &mut self, resolver: &mut R, key: ContractKey, response: Response, now: u64,
     ) -> Result<(), Error> {
         match key {
             ContractKey::Psp(id) => {
@@ -112,7 +110,7 @@ impl Spi {
                 if let Some((txid, ClaimState::Requests(requests))) =
                     claim.pending().map(|contract| (contract.txid(), contract.state()))
                 {
-                    let responses = self.psp.sign_claim(txid, requests, psp_keys, now)?;
+                    let responses = self.psp.sign_claim(txid, requests, now)?;
                     claim
                         .send(ClaimState::Responses(responses))
                         .map_err(|()| Error::InvalidClaim)?;
@@ -126,7 +124,7 @@ impl Spi {
                     exchange.pending().map(ExchangeContract::state)
                 {
                     let responses = self.esp.exchange(request, now)?;
-                    self.psp.burn(&request.burns, &request.digest(), psp_keys)?;
+                    self.psp.burn(&request.burns, &request.digest())?;
                     exchange
                         .send(ExchangeState::Answered(responses))
                         .map_err(|()| Error::WrongRequest)?;
@@ -152,7 +150,7 @@ impl Spi {
                 if let Some(ExchangeState::Requested(request)) =
                     spend.pending().map(ExchangeContract::state)
                 {
-                    let responses = self.psp.process_spend(request, psp_keys)?;
+                    let responses = self.psp.process_spend(request)?;
                     spend
                         .send(ExchangeState::Answered(responses))
                         .map_err(|()| Error::WrongRequest)?;

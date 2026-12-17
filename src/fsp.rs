@@ -1,10 +1,10 @@
 use air::Id;
-use secp256k1::PublicKey;
+use secp256k1::{PublicKey, SecretKey};
 
 use std::collections::HashMap;
 
-use crate::bdhke::{MintKeyset, SecretKeyset};
-use crate::mint::{Mint, SpendRequest};
+use crate::bdhke::MintKeyset;
+use crate::mint::{Mint, SpendRequest, Year};
 use crate::note::{
     Error, EspNote, FspNote, Month, Note, NoteRequest, NoteResponse, Purse, ReplaceRequest,
     WithdrawResponse,
@@ -43,8 +43,16 @@ pub struct Fsp {
 }
 
 impl Fsp {
-    pub fn new(service: PublicKey) -> Self {
-        Self { mint: Mint::new(service), pending: HashMap::new() }
+    pub fn new(service: PublicKey, master: SecretKey, year: Year) -> Self {
+        Self { mint: Mint::new(service, master, year), pending: HashMap::new() }
+    }
+    //called by the ASO to serve or publish the FSP mint's public keyset for an active year
+    pub fn keyset(&self, year: Year) -> Result<MintKeyset, Error> {
+        self.mint.keyset(year, b"fsp")
+    }
+    //called by the ASO on UTC year rollover to advance the FSP mint's active year and roll over its spent note lists
+    pub fn rotate_keysets(&mut self, year: Year) {
+        self.mint.rotate_keysets(year);
     }
     //called by the FSP mint within the ASO, handles a user's fspexchangerequest from their contract and records it by contract id
     pub fn exchange(
@@ -64,18 +72,18 @@ impl Fsp {
     //called by the FSP mint inside the ASO, after the SPI answers the replace contract, signs the user's FSP for that contract id
     pub fn complete(
         &mut self, id: Id, esp: &mut Purse<EspNote>, responses: Vec<NoteResponse<EspNote>>,
-        keyset: impl Fn(Month) -> MintKeyset, keys: &SecretKeyset,
+        keyset: impl Fn(Year, Month) -> Result<MintKeyset, Error>,
     ) -> Result<Vec<NoteResponse<FspNote>>, Error> {
         let requests = self.pending.get(&id).ok_or(Error::UnknownClaim)?;
-        let signed = self.mint.sign(requests, keys, ())?;
+        let signed = self.mint.sign(requests, b"fsp", ())?;
         esp.complete_all(responses, keyset)?;
         self.pending.remove(&id);
         Ok(signed)
     }
     //called by the service's FSP mint inside ASO, handles the spendrequest built by the user
     pub fn process_spend(
-        &mut self, request: &SpendRequest<FspNote>, keys: &SecretKeyset,
+        &mut self, request: &SpendRequest<FspNote>,
     ) -> Result<Vec<NoteResponse<FspNote>>, Error> {
-        self.mint.process_spend(request, keys, ())
+        self.mint.process_spend(request, b"fsp", ())
     }
 }

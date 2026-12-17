@@ -1,8 +1,8 @@
 use secp256k1::{PublicKey, SecretKey};
 use sha2::{Digest, Sha256};
 
-use crate::bdhke::{MintKeyset, SecretKeyset};
-use crate::mint::Mint;
+use crate::bdhke::MintKeyset;
+use crate::mint::{Mint, Year};
 use crate::note::{Error, EspNote, Month, NoteRequest, NoteResponse, ReplaceRequest};
 use crate::psp::PspBurn;
 
@@ -50,20 +50,25 @@ pub struct EspReplaceRequest {
     pub replaces: Vec<ReplaceRequest<EspNote>>,
 }
 
-//ESP mint, master secret from which every key is derived and shared mint struct that tracks issued and spent notes
+//ESP mint inside the SPI, wraps the shared Mint that holds its master secret, current year, and spent note lists
 #[derive(Debug)]
 pub struct Esp {
-    master: SecretKey,
     mint: Mint,
 }
 
 impl Esp {
-    pub fn new(master: SecretKey, issuer: PublicKey) -> Self {
-        Self { master, mint: Mint::new(issuer) }
+    pub fn new(issuer: PublicKey, master: SecretKey, year: Year) -> Self {
+        Self { mint: Mint::new(issuer, master, year) }
     }
     //called by the ESP mint to serve or publish public keys for a particular issue month and service ID
-    pub fn keyset(&self, service: PublicKey, month: Month) -> MintKeyset {
-        self.keys(service, month).keyset()
+    pub fn keyset(
+        &self, year: Year, service: PublicKey, month: Month,
+    ) -> Result<MintKeyset, Error> {
+        self.mint.keyset(year, &Self::label(service, month))
+    }
+    //called by the SPI on UTC year rollover to advance the ESP mint's active year and roll over its spent note lists
+    pub fn rotate_keysets(&mut self, year: Year) {
+        self.mint.rotate_keysets(year);
     }
     //called by the ESP mint, through Spi::response, after a wallet's exchange contract requests PSP for ESP
     pub fn exchange(
@@ -71,22 +76,16 @@ impl Esp {
     ) -> Result<Vec<NoteResponse<EspNote>>, Error> {
         exchange.check()?;
         let month = Month::new(now);
-        let keys = self.keys(exchange.service, month);
-        self.mint.sign(&exchange.requests, &keys, month)
+        self.mint.sign(&exchange.requests, &Self::label(exchange.service, month), month)
     }
     //called by the ESP mint through Spi::response, swaps an ASO's batch of ESP notes all or nothing
     pub fn replace(
         &mut self, replaces: &[ReplaceRequest<EspNote>],
     ) -> Result<Vec<NoteResponse<EspNote>>, Error> {
-        let keys: Vec<_> = replaces
-            .iter()
-            .map(|replace| self.keys(replace.request.terms, replace.issued))
-            .collect();
-        self.mint.replace(replaces, &keys)
+        self.mint.replace(replaces, |replace| Self::label(replace.request.terms, replace.issued))
     }
-    //called by ESP mint, whenever it needs secret keys for a particular issue month and service ID
-    fn keys(&self, service: PublicKey, month: Month) -> SecretKeyset {
-        let label = [&service.serialize()[..], &month.0.to_be_bytes()].concat();
-        SecretKeyset::derive(&self.master, &label)
+    //called by Esp::keyset, exchange, and replace to build the key derivation label for a service and issue month
+    fn label(service: PublicKey, month: Month) -> Vec<u8> {
+        [&b"esp"[..], &service.serialize(), &month.0.to_be_bytes()].concat()
     }
 }

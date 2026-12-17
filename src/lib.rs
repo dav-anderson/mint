@@ -13,6 +13,7 @@ mod fsp;
 pub use fsp::Fsp;
 
 mod mint;
+pub use mint::Year;
 
 mod note;
 pub use note::{

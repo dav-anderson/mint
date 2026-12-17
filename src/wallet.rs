@@ -14,7 +14,7 @@ use crate::claim_contract::{
 };
 use crate::esp::EspExchangeRequest;
 use crate::fsp::FspExchangeRequest;
-use crate::mint::SpendRequest;
+use crate::mint::{SpendRequest, Year};
 use crate::note::{
     Error, EspNote, FspNote, Month, Note, NoteResponse, PendingNote, PspNote, Purse,
     WithdrawRequest,
@@ -69,7 +69,7 @@ impl<X: Sent> WalletContracts<X> {
     }
     async fn response<R: Resolver>(
         &mut self, resolver: &mut R, id: Id, response: Response, purse: &mut Purse<X::Note>,
-        keyset: impl Fn(<X::Note as Note>::ResponseTerms) -> MintKeyset,
+        keyset: impl Fn(Year, <X::Note as Note>::ResponseTerms) -> Result<MintKeyset, Error>,
     ) -> Result<(), Error> {
         let contract = self.contracts.get_mut(&id).ok_or(Error::UnknownClaim)?;
         contract.response(resolver, response).await;
@@ -156,32 +156,36 @@ impl Wallet {
     }
     //called by the wallet with AIR's answer for one PSP purchase
     pub async fn psp_response<R: Resolver>(
-        &mut self, resolver: &mut R, id: Id, response: Response, keyset: &MintKeyset,
+        &mut self, resolver: &mut R, id: Id, response: Response,
+        keyset: impl Fn(Year) -> Result<MintKeyset, Error>,
     ) -> Result<(), Error> {
         self.psp_wallet.response(resolver, id, response, keyset).await
     }
     //called by the wallet with AIR's answer for one ESP exchange
     pub async fn esp_response<R: Resolver>(
         &mut self, resolver: &mut R, id: Id, response: Response,
-        keyset: impl Fn(Month) -> MintKeyset,
+        keyset: impl Fn(Year, Month) -> Result<MintKeyset, Error>,
     ) -> Result<(), Error> {
         self.esp_wallet.response(resolver, id, response, keyset).await
     }
     //called by the wallet with AIR's answer for one FSP exchange
     pub async fn fsp_response<R: Resolver>(
-        &mut self, resolver: &mut R, id: Id, response: Response, keyset: &MintKeyset,
+        &mut self, resolver: &mut R, id: Id, response: Response,
+        keyset: impl Fn(Year) -> Result<MintKeyset, Error>,
     ) -> Result<(), Error> {
         self.fsp_wallet.response(resolver, id, response, keyset).await
     }
     //called by the wallet with AIR's answer for one PSP spend
     pub async fn psp_spend_response<R: Resolver>(
-        &mut self, resolver: &mut R, id: Id, response: Response, keyset: &MintKeyset,
+        &mut self, resolver: &mut R, id: Id, response: Response,
+        keyset: impl Fn(Year) -> Result<MintKeyset, Error>,
     ) -> Result<(), Error> {
         self.psp_wallet.spend_response(resolver, id, response, keyset).await
     }
     //called by the wallet with AIR's answer for one FSP spend
     pub async fn fsp_spend_response<R: Resolver>(
-        &mut self, resolver: &mut R, id: Id, response: Response, keyset: &MintKeyset,
+        &mut self, resolver: &mut R, id: Id, response: Response,
+        keyset: impl Fn(Year) -> Result<MintKeyset, Error>,
     ) -> Result<(), Error> {
         self.fsp_wallet.spend_response(resolver, id, response, keyset).await
     }
@@ -208,7 +212,8 @@ impl PspPurchase {
     }
     //called after mint sends the wallet its pspclaimresponse, turns the mint's blind signature into spendable notes
     fn unblind_all(
-        &mut self, responses: Vec<NoteResponse<PspNote>>, keyset: &MintKeyset,
+        &mut self, responses: Vec<NoteResponse<PspNote>>,
+        keyset: impl Fn(Year) -> Result<MintKeyset, Error>,
     ) -> Result<Vec<PspNote>, Error> {
         if responses.len() != self.pending.len() {
             return Err(Error::InvalidProof);
@@ -218,7 +223,10 @@ impl PspPurchase {
             .iter()
             .cloned()
             .zip(responses)
-            .map(|(pending, response)| pending.response(response, keyset))
+            .map(|(pending, response)| {
+                let keyset = keyset(response.year)?;
+                pending.response(response, &keyset)
+            })
             .collect::<Result<Vec<_>, Error>>()?;
         self.pending.clear();
         Ok(notes)
@@ -287,7 +295,8 @@ impl PspWallet {
         purchases.chain(spends.map(|(id, request)| (ContractKey::PspSpend(id), request))).collect()
     }
     pub async fn response<R: Resolver>(
-        &mut self, resolver: &mut R, id: Id, response: Response, keyset: &MintKeyset,
+        &mut self, resolver: &mut R, id: Id, response: Response,
+        keyset: impl Fn(Year) -> Result<MintKeyset, Error>,
     ) -> Result<(), Error> {
         let purchase = self.purchases.get_mut(&id).ok_or(Error::UnknownClaim)?;
         match purchase.instance.response(resolver, response).await {
@@ -323,9 +332,10 @@ impl PspWallet {
     }
     //called by the wallet with AIR's answer for one PSP spend, once the SPI's answer is confirmed unblinds the change into the purse and drops the spend
     pub async fn spend_response<R: Resolver>(
-        &mut self, resolver: &mut R, id: Id, response: Response, keyset: &MintKeyset,
+        &mut self, resolver: &mut R, id: Id, response: Response,
+        keyset: impl Fn(Year) -> Result<MintKeyset, Error>,
     ) -> Result<(), Error> {
-        self.spends.response(resolver, id, response, &mut self.psp, |_| *keyset).await
+        self.spends.response(resolver, id, response, &mut self.psp, |year, ()| keyset(year)).await
     }
 }
 
@@ -370,7 +380,7 @@ impl EspWallet {
     //called by the wallet with AIR's answer for one exchange, once the SPI's answer is confirmed unblinds the signed notes into the purse and drops the exchange
     pub async fn response<R: Resolver>(
         &mut self, resolver: &mut R, id: Id, response: Response,
-        keyset: impl Fn(Month) -> MintKeyset,
+        keyset: impl Fn(Year, Month) -> Result<MintKeyset, Error>,
     ) -> Result<(), Error> {
         self.exchanges.response(resolver, id, response, &mut self.esp, keyset).await
     }
@@ -419,9 +429,12 @@ impl FspWallet {
     }
     //called by the wallet with AIR's answer for one FSP exchange, once the ASO's answer is confirmed unblinds the signed notes into the purse and drops the exchange
     pub async fn response<R: Resolver>(
-        &mut self, resolver: &mut R, id: Id, response: Response, keyset: &MintKeyset,
+        &mut self, resolver: &mut R, id: Id, response: Response,
+        keyset: impl Fn(Year) -> Result<MintKeyset, Error>,
     ) -> Result<(), Error> {
-        self.exchanges.response(resolver, id, response, &mut self.fsp, |_| *keyset).await
+        self.exchanges
+            .response(resolver, id, response, &mut self.fsp, |year, ()| keyset(year))
+            .await
     }
     //called by the wallet to pay a service with FSP, creates the spend contract and returns its location to hand to the ASO
     pub fn spend(
@@ -438,8 +451,9 @@ impl FspWallet {
     }
     //called by the wallet with AIR's answer for one FSP spend, once the ASO's answer is confirmed unblinds the change into the purse and drops the spend
     pub async fn spend_response<R: Resolver>(
-        &mut self, resolver: &mut R, id: Id, response: Response, keyset: &MintKeyset,
+        &mut self, resolver: &mut R, id: Id, response: Response,
+        keyset: impl Fn(Year) -> Result<MintKeyset, Error>,
     ) -> Result<(), Error> {
-        self.spends.response(resolver, id, response, &mut self.fsp, |_| *keyset).await
+        self.spends.response(resolver, id, response, &mut self.fsp, |year, ()| keyset(year)).await
     }
 }

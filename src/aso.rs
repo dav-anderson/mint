@@ -2,11 +2,11 @@ use air::{Contract, Id, Instance, Location, Name, Request, Resolver, Response, S
 
 use std::collections::HashMap;
 
-use crate::bdhke::{MintKeyset, SecretKeyset};
+use crate::bdhke::MintKeyset;
 use crate::claim_contract::{ExchangeContract, ExchangeState, Instances};
 use crate::esp::EspReplaceRequest;
 use crate::fsp::{Fsp, FspExchangeRequest};
-use crate::mint::SpendRequest;
+use crate::mint::{SpendRequest, Year};
 use crate::note::{Error, FspNote, Month};
 use crate::wallet::{ContractKey, Wallet};
 
@@ -77,7 +77,7 @@ impl Aso {
     //called by the ASO with AIR's answer for one contract, starts the ESP replace with the SPI for a requested FSP exchange, or once the SPI answers signs the FSP and posts it to the user, or checks a requested FSP spend and posts the signed change in the same step
     pub async fn response<R: Resolver>(
         &mut self, resolver: &mut R, key: ContractKey, response: Response, spi: Name,
-        esp_keyset: impl Fn(Month) -> MintKeyset, fsp_keys: &SecretKeyset,
+        esp_keyset: impl Fn(Year, Month) -> Result<MintKeyset, Error>,
     ) -> Result<Option<Location>, Error> {
         match key {
             ContractKey::Fsp(id) => {
@@ -108,7 +108,7 @@ impl Aso {
                 {
                     let exchange = self.exchanges.get_mut(&id).ok_or(Error::UnknownClaim)?;
                     let esp = self.wallet.esp_purse();
-                    let signed = self.fsp.complete(id, esp, responses, esp_keyset, fsp_keys)?;
+                    let signed = self.fsp.complete(id, esp, responses, esp_keyset)?;
                     exchange
                         .send(ExchangeState::Answered(signed))
                         .map_err(|()| Error::WrongRequest)?;
@@ -122,7 +122,7 @@ impl Aso {
                 if let Some(ExchangeState::Requested(request)) =
                     spend.pending().map(ExchangeContract::state)
                 {
-                    let responses = self.fsp.process_spend(request, fsp_keys)?;
+                    let responses = self.fsp.process_spend(request)?;
                     spend
                         .send(ExchangeState::Answered(responses))
                         .map_err(|()| Error::WrongRequest)?;

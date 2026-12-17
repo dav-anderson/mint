@@ -165,7 +165,7 @@ impl SecretKeyset {
         Self {
             secrets: std::array::from_fn(|index| {
                 let hash = Sha256::new()
-                    .chain_update(b"mint/esp-keyset/v1")
+                    .chain_update(b"mint/year-keyset/v1")
                     .chain_update(master.secret_bytes())
                     .chain_update(label)
                     .chain_update([index as u8])

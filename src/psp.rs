@@ -3,8 +3,8 @@ use secp256k1::ellswift::ElligatorSwift;
 use secp256k1::schnorr::Signature;
 use secp256k1::{PublicKey, SECP256K1, SecretKey};
 
-use crate::bdhke::{Denomination, SecretKeyset};
-use crate::mint::{Mint, SpendRequest};
+use crate::bdhke::{Denomination, MintKeyset};
+use crate::mint::{Mint, SpendRequest, Year};
 use crate::note::{Error, Note, NoteRequest, NoteResponse, PspNote, ReplaceRequest};
 
 const MAX_AGE_SECS: u64 = 120;
@@ -76,6 +76,7 @@ impl PspPurchaseRequest {
 pub struct PspBurn {
     pub amount: Denomination,
     pub issuer: PublicKey,
+    pub year: Year,
     pub public_key: PublicKey,
     pub signature: PublicKey,
     pub spend_signature: Signature,
@@ -87,14 +88,11 @@ impl PspBurn {
         Self {
             amount: base.amount(),
             issuer: base.issuer(),
+            year: base.year(),
             public_key: base.public_key(),
             signature: base.signature(),
             spend_signature: base.sign(digest),
         }
-    }
-    //called by psp::check_burns and psp::burn, getter for the public keys of a list of psp burns, checked against and then added to the spent list
-    fn public_keys(burns: &[Self]) -> impl Iterator<Item = PublicKey> + '_ {
-        burns.iter().map(|burn| burn.public_key)
     }
 }
 
@@ -109,14 +107,22 @@ pub struct Psp {
 }
 
 impl Psp {
-    pub fn new(secret: SecretKey) -> Self {
+    pub fn new(secret: SecretKey, master: SecretKey, year: Year) -> Self {
         Self {
             secret,
             claims: Vec::new(),
             processed: Vec::new(),
             rate: None,
-            mint: Mint::new(secret.public_key(SECP256K1)),
+            mint: Mint::new(secret.public_key(SECP256K1), master, year),
         }
+    }
+    //called by the SPI to serve or publish the PSP mint's public keyset for an active year
+    pub fn keyset(&self, year: Year) -> Result<MintKeyset, Error> {
+        self.mint.keyset(year, b"psp")
+    }
+    //called by the SPI on UTC year rollover to advance the PSP mint's active year and roll over its spent note lists
+    pub fn rotate_keysets(&mut self, year: Year) {
+        self.mint.rotate_keysets(year);
     }
     //SPI uses to set the psp price rate based on btc price feed
     pub fn set_rate(&mut self, prices: &BtcPrices, now: u64) -> Result<(), Error> {
@@ -124,27 +130,39 @@ impl Psp {
         Ok(())
     }
     //called by the psp mint after esp mint has signed an exchangerequest when swapping PSP->ESP
-    pub fn burn(
-        &mut self, burns: &[PspBurn], digest: &[u8; 32], keys: &SecretKeyset,
-    ) -> Result<(), Error> {
-        self.check_burns(burns, digest, keys)?;
-        self.mint.spent.record(PspBurn::public_keys(burns));
-        Ok(())
+    pub fn burn(&mut self, burns: &[PspBurn], digest: &[u8; 32]) -> Result<(), Error> {
+        for burn in burns {
+            if burn.issuer != self.mint.issuer {
+                return Err(Error::WrongRequest);
+            }
+            SECP256K1
+                .verify_schnorr(
+                    &burn.spend_signature,
+                    digest,
+                    &burn.public_key.x_only_public_key().0,
+                )
+                .map_err(|_| Error::InvalidSignature)?;
+        }
+        let notes: Vec<_> = burns
+            .iter()
+            .map(|burn| (burn.year, burn.amount, burn.signature, burn.public_key))
+            .collect();
+        self.mint.consume_notes(&notes, b"psp")
     }
     //called by psp mint when handling a replacerequest from a wallet that just received psp from someone else and is replacing it
     pub fn replace(
-        &mut self, replace: &ReplaceRequest<PspNote>, keys: &SecretKeyset,
+        &mut self, replace: &ReplaceRequest<PspNote>,
     ) -> Result<NoteResponse<PspNote>, Error> {
         self.mint
-            .replace(std::slice::from_ref(replace), std::slice::from_ref(keys))?
+            .replace(std::slice::from_ref(replace), |_| b"psp".to_vec())?
             .pop()
             .ok_or(Error::InvalidProof)
     }
     //handles an incoming spendrequest, checks a user's payment and signs their change
     pub fn process_spend(
-        &mut self, request: &SpendRequest<PspNote>, keys: &SecretKeyset,
+        &mut self, request: &SpendRequest<PspNote>,
     ) -> Result<Vec<NoteResponse<PspNote>>, Error> {
-        self.mint.process_spend(request, keys, ())
+        self.mint.process_spend(request, b"psp", ())
     }
     //called by the SPI's psp mint after receiving a Bitcoin payment, creates a psppurchaseresponse
     pub fn receive(
@@ -173,7 +191,7 @@ impl Psp {
     }
     //called by the psp mint, handling a pspclaimrequest built by the users wallet, this is where psp notes are issued
     pub fn sign_claim(
-        &mut self, txid: [u8; 32], requests: &[NoteRequest<PspNote>], keys: &SecretKeyset, now: u64,
+        &mut self, txid: [u8; 32], requests: &[NoteRequest<PspNote>], now: u64,
     ) -> Result<Vec<NoteResponse<PspNote>>, Error> {
         let index =
             self.claims.iter().position(|claim| claim.txid == txid).ok_or(Error::WrongTxid)?;
@@ -185,7 +203,7 @@ impl Psp {
             return Err(Error::ClaimExpired);
         }
         let signed = NoteRequest::check_total(requests, u128::from(entry.amount))
-            .and_then(|()| self.mint.sign(requests, keys, ()));
+            .and_then(|()| self.mint.sign(requests, b"psp", ()));
         let entry = &mut self.claims[index];
         match (&signed, entry.last_chance) {
             (Ok(_), _) => entry.status = ClaimStatus::Claimed(now),
@@ -201,28 +219,6 @@ impl Psp {
                 claim.status = ClaimStatus::Expired(now);
             }
         }
-    }
-    //called by the psp mint during a psp->esp exchange, checks notes against the spent note list
-    fn check_burns(
-        &self, burns: &[PspBurn], digest: &[u8; 32], keys: &SecretKeyset,
-    ) -> Result<(), Error> {
-        self.mint.spent.check(&PspBurn::public_keys(burns).collect::<Vec<_>>())?;
-        burns.iter().try_for_each(|burn| self.check_burn(burn, digest, keys))
-    }
-    //called by check_burns once per burn during a psp-esp exchange after the batch spent check,
-    //proves the mint issued the note, the mint's signature on the note's public key is valid, and the spend signature is valid
-    fn check_burn(
-        &self, burn: &PspBurn, digest: &[u8; 32], keys: &SecretKeyset,
-    ) -> Result<(), Error> {
-        if burn.issuer != self.mint.issuer {
-            return Err(Error::WrongRequest);
-        }
-        if !keys.verify(burn.amount, burn.signature, &burn.public_key) {
-            return Err(Error::InvalidSignature);
-        }
-        SECP256K1
-            .verify_schnorr(&burn.spend_signature, digest, &burn.public_key.x_only_public_key().0)
-            .map_err(|_| Error::InvalidSignature)
     }
     //called by psp mint within receive, turns sats into a dollar value
     fn cents(&self, sats: u64) -> Result<u64, Error> {
