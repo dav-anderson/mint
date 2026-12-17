@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use crate::claim_contract::{
     ClaimContract, ClaimState, ExchangeContract, ExchangeState, Instances,
 };
-use crate::esp::{Esp, EspExchangeRequest, EspReplaceRequest};
+use crate::esp::{Esp, EspExchangeRequest};
 use crate::mint::SpendRequest;
-use crate::note::{Error, PspNote};
+use crate::note::{Error, EspNote, PspNote, ReplaceBatch};
 use crate::psp::{Psp, PspPurchaseRequest};
 use crate::wallet::{ContractKey, Wallet};
 
@@ -20,7 +20,8 @@ pub struct Spi {
     secret: Secret,
     claims: HashMap<Id, Instance<ClaimContract>>,
     exchanges: HashMap<Id, Instance<ExchangeContract<EspExchangeRequest>>>,
-    replaces: HashMap<Id, Instance<ExchangeContract<EspReplaceRequest>>>,
+    psp_replaces: HashMap<Id, Instance<ExchangeContract<ReplaceBatch<PspNote>>>>,
+    esp_replaces: HashMap<Id, Instance<ExchangeContract<ReplaceBatch<EspNote>>>>,
     spends: HashMap<Id, Instance<ExchangeContract<SpendRequest<PspNote>>>>,
 }
 
@@ -33,7 +34,8 @@ impl Spi {
             secret,
             claims: HashMap::new(),
             exchanges: HashMap::new(),
-            replaces: HashMap::new(),
+            psp_replaces: HashMap::new(),
+            esp_replaces: HashMap::new(),
             spends: HashMap::new(),
         }
     }
@@ -49,16 +51,20 @@ impl Spi {
         self.claims.insert(Id::from(txid), claim);
         Ok(())
     }
-    //called by the SPI when it is handed an ESP exchange, ESP replace or PSP spend contract location, refuses any other contract and joins it
+    //called by the SPI when it is handed an ESP exchange, PSP or ESP replace or PSP spend contract location, refuses any other contract and joins it
     pub fn receive_exchange(&mut self, location: Location) -> Result<(), Error> {
         if location.contract == ExchangeContract::<EspExchangeRequest>::id() {
             let exchange = Instance::receive(self.secret.clone(), location)
                 .map_err(|_| Error::WrongRequest)?;
             self.exchanges.insert(exchange.id(), exchange);
-        } else if location.contract == ExchangeContract::<EspReplaceRequest>::id() {
+        } else if location.contract == ExchangeContract::<ReplaceBatch<PspNote>>::id() {
             let replace = Instance::receive(self.secret.clone(), location)
                 .map_err(|_| Error::WrongRequest)?;
-            self.replaces.insert(replace.id(), replace);
+            self.psp_replaces.insert(replace.id(), replace);
+        } else if location.contract == ExchangeContract::<ReplaceBatch<EspNote>>::id() {
+            let replace = Instance::receive(self.secret.clone(), location)
+                .map_err(|_| Error::WrongRequest)?;
+            self.esp_replaces.insert(replace.id(), replace);
         } else if location.contract == ExchangeContract::<SpendRequest<PspNote>>::id() {
             let spend = Instance::receive(self.secret.clone(), location)
                 .map_err(|_| Error::WrongRequest)?;
@@ -73,11 +79,19 @@ impl Spi {
             self.claims.start().into_iter().map(|(id, start)| (ContractKey::Psp(id), start));
         let exchanges =
             self.exchanges.start().into_iter().map(|(id, start)| (ContractKey::Esp(id), start));
-        let replaces =
-            self.replaces.start().into_iter().map(|(id, start)| (ContractKey::Replace(id), start));
+        let psp_replaces = self
+            .psp_replaces
+            .start()
+            .into_iter()
+            .map(|(id, start)| (ContractKey::PspReplace(id), start));
+        let esp_replaces = self
+            .esp_replaces
+            .start()
+            .into_iter()
+            .map(|(id, start)| (ContractKey::EspReplace(id), start));
         let spends =
             self.spends.start().into_iter().map(|(id, start)| (ContractKey::PspSpend(id), start));
-        claims.chain(exchanges).chain(replaces).chain(spends).collect()
+        claims.chain(exchanges).chain(psp_replaces).chain(esp_replaces).chain(spends).collect()
     }
     pub fn request(&mut self) -> HashMap<ContractKey, Request> {
         let claims =
@@ -87,19 +101,24 @@ impl Spi {
             .request()
             .into_iter()
             .map(|(id, request)| (ContractKey::Esp(id), request));
-        let replaces = self
-            .replaces
+        let psp_replaces = self
+            .psp_replaces
             .request()
             .into_iter()
-            .map(|(id, request)| (ContractKey::Replace(id), request));
+            .map(|(id, request)| (ContractKey::PspReplace(id), request));
+        let esp_replaces = self
+            .esp_replaces
+            .request()
+            .into_iter()
+            .map(|(id, request)| (ContractKey::EspReplace(id), request));
         let spends = self
             .spends
             .request()
             .into_iter()
             .map(|(id, request)| (ContractKey::PspSpend(id), request));
-        claims.chain(exchanges).chain(replaces).chain(spends).collect()
+        claims.chain(exchanges).chain(psp_replaces).chain(esp_replaces).chain(spends).collect()
     }
-    //called by the SPI with AIR's answer for one contract, signs a requested PSP claim, or signs a requested ESP exchange, burns the PSP and posts the answer in the same step, or swaps a requested ESP replace batch and posts the answer in the same step, or checks a requested PSP spend and posts the signed change in the same step
+    //called by the SPI with AIR's answer for one contract, signs a requested PSP claim, or signs a requested ESP exchange, burns the PSP and posts the answer in the same step, or swaps a requested PSP or ESP replace batch and posts the answer in the same step, or checks a requested PSP spend and posts the signed change in the same step
     pub async fn response<R: Resolver>(
         &mut self, resolver: &mut R, key: ContractKey, response: Response, now: u64,
     ) -> Result<(), Error> {
@@ -131,8 +150,21 @@ impl Spi {
                 }
                 Ok(())
             }
-            ContractKey::Replace(id) => {
-                let replace = self.replaces.get_mut(&id).ok_or(Error::UnknownClaim)?;
+            ContractKey::PspReplace(id) => {
+                let replace = self.psp_replaces.get_mut(&id).ok_or(Error::UnknownClaim)?;
+                replace.response(resolver, response).await;
+                if let Some(ExchangeState::Requested(request)) =
+                    replace.pending().map(ExchangeContract::state)
+                {
+                    let responses = self.psp.replace(&request.replaces)?;
+                    replace
+                        .send(ExchangeState::Answered(responses))
+                        .map_err(|()| Error::WrongRequest)?;
+                }
+                Ok(())
+            }
+            ContractKey::EspReplace(id) => {
+                let replace = self.esp_replaces.get_mut(&id).ok_or(Error::UnknownClaim)?;
                 replace.response(resolver, response).await;
                 if let Some(ExchangeState::Requested(request)) =
                     replace.pending().map(ExchangeContract::state)
@@ -157,7 +189,9 @@ impl Spi {
                 }
                 Ok(())
             }
-            ContractKey::Fsp(_) | ContractKey::FspSpend(_) => Err(Error::WrongRequest),
+            ContractKey::Fsp(_) | ContractKey::FspReplace(_) | ContractKey::FspSpend(_) => {
+                Err(Error::WrongRequest)
+            }
         }
     }
 }

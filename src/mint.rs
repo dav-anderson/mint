@@ -134,6 +134,9 @@ impl Mint {
     pub fn replace<N: Note>(
         &mut self, replaces: &[ReplaceRequest<N>], label: impl Fn(&ReplaceRequest<N>) -> Vec<u8>,
     ) -> Result<Vec<NoteResponse<N>>, Error> {
+        if replaces.iter().any(|replace| replace.request.issuer != self.issuer) {
+            return Err(Error::WrongRequest);
+        }
         let notes: Vec<_> = replaces
             .iter()
             .map(|replace| (replace.year, replace.spend_secret.public_key(SECP256K1)))

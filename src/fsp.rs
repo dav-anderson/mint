@@ -80,6 +80,12 @@ impl Fsp {
         self.pending.remove(&id);
         Ok(signed)
     }
+    //called by the FSP mint through Aso::response, swaps a batch of FSP notes all or nothing
+    pub fn replace(
+        &mut self, replaces: &[ReplaceRequest<FspNote>],
+    ) -> Result<Vec<NoteResponse<FspNote>>, Error> {
+        self.mint.replace(replaces, |_| b"fsp".to_vec())
+    }
     //called by the service's FSP mint inside ASO, handles the spendrequest built by the user
     pub fn process_spend(
         &mut self, request: &SpendRequest<FspNote>,

@@ -149,14 +149,11 @@ impl Psp {
             .collect();
         self.mint.consume_notes(&notes, b"psp")
     }
-    //called by psp mint when handling a replacerequest from a wallet that just received psp from someone else and is replacing it
+    //called by the PSP mint through Spi::response, swaps a batch of PSP notes all or nothing
     pub fn replace(
-        &mut self, replace: &ReplaceRequest<PspNote>,
-    ) -> Result<NoteResponse<PspNote>, Error> {
-        self.mint
-            .replace(std::slice::from_ref(replace), |_| b"psp".to_vec())?
-            .pop()
-            .ok_or(Error::InvalidProof)
+        &mut self, replaces: &[ReplaceRequest<PspNote>],
+    ) -> Result<Vec<NoteResponse<PspNote>>, Error> {
+        self.mint.replace(replaces, |_| b"psp".to_vec())
     }
     //handles an incoming spendrequest, checks a user's payment and signs their change
     pub fn process_spend(

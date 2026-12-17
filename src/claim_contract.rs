@@ -7,10 +7,10 @@ use std::fmt::Debug;
 use std::hash::Hash;
 
 use crate::bdhke::Denomination;
-use crate::esp::{EspExchangeRequest, EspReplaceRequest};
+use crate::esp::EspExchangeRequest;
 use crate::fsp::FspExchangeRequest;
 use crate::mint::SpendRequest;
-use crate::note::{EspNote, FspNote, Note, NoteRequest, NoteResponse, PspNote};
+use crate::note::{EspNote, FspNote, Note, NoteRequest, NoteResponse, PspNote, ReplaceBatch};
 
 //only the claim owner may post requests, only the SPI may post responses
 #[derive(Clone, Debug, Hash, serde::Serialize, serde::Deserialize)]
@@ -90,7 +90,7 @@ impl ClaimContract {
     }
 }
 
-//returns the state of an fsp or esp exchange, esp replace or psp or fsp spend contract
+//returns the state of an fsp or esp exchange, psp, esp or fsp replace or psp or fsp spend contract
 #[derive(Clone, Debug, Hash, Serialize, Deserialize)]
 #[serde(bound = "X: Sent")]
 pub enum ExchangeState<X: Sent> {
@@ -98,7 +98,7 @@ pub enum ExchangeState<X: Sent> {
     Answered(Vec<NoteResponse<X::Note>>),
 }
 
-//AIR contract that carries an fsp or esp exchange, an esp replace or a psp or fsp spend
+//AIR contract that carries an fsp or esp exchange, a psp, esp or fsp replace or a psp or fsp spend
 #[derive(Clone, Debug, Hash, Serialize, Deserialize)]
 #[serde(bound = "X: Sent")]
 pub struct ExchangeContract<X: Sent> {
@@ -129,10 +129,24 @@ impl Sent for FspExchangeRequest {
     }
 }
 
-impl Sent for EspReplaceRequest {
+impl Sent for ReplaceBatch<PspNote> {
+    type Note = PspNote;
+    fn id() -> Id {
+        Id::hash("mint/psp-replace-contract/v1")
+    }
+}
+
+impl Sent for ReplaceBatch<EspNote> {
     type Note = EspNote;
     fn id() -> Id {
         Id::hash("mint/esp-replace-contract/v1")
+    }
+}
+
+impl Sent for ReplaceBatch<FspNote> {
+    type Note = FspNote;
+    fn id() -> Id {
+        Id::hash("mint/fsp-replace-contract/v1")
     }
 }
 

@@ -337,6 +337,18 @@ impl<N: Note> ReplaceRequest<N> {
     }
 }
 
+//batch of replace requests sent to a mint in a replace contract, the mint checks and swaps every note all or nothing and posts the signed replacements
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(bound(
+    serialize = "N::RequestTerms: serde::Serialize, N::ResponseTerms: serde::Serialize"
+))]
+#[serde(bound(
+    deserialize = "N::RequestTerms: serde::Deserialize<'de>, N::ResponseTerms: serde::Deserialize<'de>"
+))]
+pub struct ReplaceBatch<N: Note> {
+    pub replaces: Vec<ReplaceRequest<N>>,
+}
+
 //a note which has been requested by a wallet with the mint but is not yet fully settled
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingNote<N: Note> {
@@ -436,9 +448,49 @@ impl<N: Note> Purse<N> {
     }
     //called by a receiving wallet, holds and replaces a received note from a withdraw response with a fresh note, returns a replace request
     pub fn accept_spend(&mut self, response: WithdrawResponse<N>) -> ReplaceRequest<N> {
-        let (pending, replace) = response.note.replace();
-        self.pending.push(pending);
-        replace
+        self.replace_note(response.note)
+    }
+    //called by the wallet on year rollover, removes notes older than the previous year from the purse and returns them as lost to expiry
+    pub fn drop_retired(&mut self, current_year: Year) -> Vec<N> {
+        let cutoff = current_year.0.saturating_sub(1);
+        let (retired, kept) = std::mem::take(&mut self.notes)
+            .into_iter()
+            .partition(|note| note.base().year().0 < cutoff);
+        self.notes = kept;
+        retired
+    }
+    //called by the wallet on year rollover, takes previous-year notes matching the issuer and terms, holds their pending notes and returns their replace requests
+    pub fn roll_over(
+        &mut self, current_year: Year, issuer: PublicKey, terms: N::RequestTerms,
+    ) -> Vec<ReplaceRequest<N>> {
+        let (to_roll, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.notes).into_iter().partition(|note| {
+                current_year.0.checked_sub(1) == Some(note.base().year().0)
+                    && note.base().issuer() == issuer
+                    && note.terms() == terms
+            });
+        self.notes = kept;
+        to_roll.into_iter().map(|note| self.replace_note(note)).collect()
+    }
+    //called by the wallet when a replace contract fails to start, drops its pending notes and puts the original notes back in the purse
+    pub fn cancel_replace(&mut self, replaces: Vec<ReplaceRequest<N>>) {
+        self.pending.retain(|pending| {
+            !replaces.iter().any(|replace| replace.request.point == pending.point())
+        });
+        let notes = replaces
+            .into_iter()
+            .map(|replace| {
+                let base = BaseNote::new(
+                    replace.request.amount,
+                    replace.request.issuer,
+                    replace.year,
+                    replace.signature,
+                    replace.spend_secret,
+                );
+                N::new(base, replace.request.terms, replace.issued)
+            })
+            .collect();
+        self.add(notes);
     }
     //called by the wallet to create a new noterequest and build the pendingnotes that remain in the purse
     pub fn request(
@@ -488,6 +540,12 @@ impl<N: Note> Purse<N> {
         self.pending = pending;
         self.add(notes);
         Ok(())
+    }
+    //called by Purse::accept_spend and Purse::roll_over, turns one note into a replace request and holds its pending note
+    fn replace_note(&mut self, note: N) -> ReplaceRequest<N> {
+        let (pending, replace) = note.replace();
+        self.pending.push(pending);
+        replace
     }
 }
 

@@ -44,12 +44,6 @@ impl EspExchangeRequest {
     }
 }
 
-//the ASO's batch of ESP replace requests, sent to the SPI in a replace contract during an FSP exchange, all or nothing
-#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub struct EspReplaceRequest {
-    pub replaces: Vec<ReplaceRequest<EspNote>>,
-}
-
 //ESP mint inside the SPI, wraps the shared Mint that holds its master secret, current year, and spent note lists
 #[derive(Debug)]
 pub struct Esp {
@@ -78,7 +72,7 @@ impl Esp {
         let month = Month::new(now);
         self.mint.sign(&exchange.requests, &Self::label(exchange.service, month), month)
     }
-    //called by the ESP mint through Spi::response, swaps an ASO's batch of ESP notes all or nothing
+    //called by the ESP mint through Spi::response, swaps a batch of ESP notes all or nothing
     pub fn replace(
         &mut self, replaces: &[ReplaceRequest<EspNote>],
     ) -> Result<Vec<NoteResponse<EspNote>>, Error> {

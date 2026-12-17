@@ -16,7 +16,7 @@ use crate::esp::EspExchangeRequest;
 use crate::fsp::FspExchangeRequest;
 use crate::mint::{SpendRequest, Year};
 use crate::note::{
-    Error, EspNote, FspNote, Month, Note, NoteResponse, PendingNote, PspNote, Purse,
+    Error, EspNote, FspNote, Month, Note, NoteResponse, PendingNote, PspNote, Purse, ReplaceBatch,
     WithdrawRequest,
 };
 use crate::psp::{PspBurn, PspPurchaseRequest};
@@ -30,13 +30,15 @@ pub struct PurchaseDraft {
     pub psp_mint: PublicKey,
 }
 
-//tags an AIR contract id as a PSP claim, ESP exchange, FSP exchange, ESP replace or PSP/FSP spend, so one start/request/response covers every contract
+//tags an AIR contract id as a PSP claim, ESP exchange, FSP exchange, PSP/ESP/FSP replace or PSP/FSP spend, so one start/request/response covers every contract
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ContractKey {
     Psp(Id),
     Esp(Id),
     Fsp(Id),
-    Replace(Id),
+    PspReplace(Id),
+    EspReplace(Id),
+    FspReplace(Id),
     PspSpend(Id),
     FspSpend(Id),
 }
@@ -107,6 +109,34 @@ impl Wallet {
     //called by the ASO to reach the wallet's ESP purse, which the FSP mint uses to hold and finish the ESP swapped in from users
     pub fn esp_purse(&mut self) -> &mut Purse<EspNote> {
         &mut self.esp_wallet.esp
+    }
+    //called by the wallet app on year rollover, drops retired notes from all three purses and returns them
+    pub fn drop_retired(
+        &mut self, current_year: Year,
+    ) -> (Vec<PspNote>, Vec<EspNote>, Vec<FspNote>) {
+        (
+            self.psp_wallet.psp.drop_retired(current_year),
+            self.esp_wallet.esp.drop_retired(current_year),
+            self.fsp_wallet.fsp.drop_retired(current_year),
+        )
+    }
+    //called by the wallet to roll over previous-year PSP notes for an issuer, returns the replace contract location to hand to the SPI or None if there are none
+    pub fn psp_roll_over(
+        &mut self, current_year: Year, issuer: PublicKey, spi: Name,
+    ) -> Result<Option<Location>, Error> {
+        self.psp_wallet.roll_over(current_year, issuer, spi)
+    }
+    //called by the wallet to roll over previous-year ESP notes for an issuer and service, returns the replace contract location to hand to the SPI or None if there are none
+    pub fn esp_roll_over(
+        &mut self, current_year: Year, issuer: PublicKey, service: PublicKey, spi: Name,
+    ) -> Result<Option<Location>, Error> {
+        self.esp_wallet.roll_over(current_year, issuer, service, spi)
+    }
+    //called by the wallet to roll over previous-year FSP notes for a service, returns the replace contract location to hand to the ASO or None if there are none
+    pub fn fsp_roll_over(
+        &mut self, current_year: Year, service: PublicKey, aso: Name,
+    ) -> Result<Option<Location>, Error> {
+        self.fsp_wallet.roll_over(current_year, service, aso)
     }
     pub fn draft_purchase(&self, psp_mint: &PublicKey, sats: u64) -> PurchaseDraft {
         self.psp_wallet.draft_purchase(psp_mint, sats)
@@ -189,6 +219,27 @@ impl Wallet {
     ) -> Result<(), Error> {
         self.fsp_wallet.spend_response(resolver, id, response, keyset).await
     }
+    //called by the wallet with AIR's answer for one PSP replace
+    pub async fn psp_replace_response<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response,
+        keyset: impl Fn(Year) -> Result<MintKeyset, Error>,
+    ) -> Result<(), Error> {
+        self.psp_wallet.replace_response(resolver, id, response, keyset).await
+    }
+    //called by the wallet with AIR's answer for one ESP replace
+    pub async fn esp_replace_response<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response,
+        keyset: impl Fn(Year, Month) -> Result<MintKeyset, Error>,
+    ) -> Result<(), Error> {
+        self.esp_wallet.replace_response(resolver, id, response, keyset).await
+    }
+    //called by the wallet with AIR's answer for one FSP replace
+    pub async fn fsp_replace_response<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response,
+        keyset: impl Fn(Year) -> Result<MintKeyset, Error>,
+    ) -> Result<(), Error> {
+        self.fsp_wallet.replace_response(resolver, id, response, keyset).await
+    }
 }
 
 //wallet's record of one purchase, claim secret, payload, txid, pending notes, this is dropped after it's claimed
@@ -238,6 +289,7 @@ impl PspPurchase {
 pub struct PspWallet {
     psp: Purse<PspNote>,
     purchases: HashMap<Id, PspPurchase>,
+    replaces: WalletContracts<ReplaceBatch<PspNote>>,
     spends: WalletContracts<SpendRequest<PspNote>>,
 }
 
@@ -284,15 +336,30 @@ impl PspWallet {
             .purchases
             .iter_mut()
             .map(|(id, purchase)| (ContractKey::Psp(*id), purchase.instance.start()));
-        let spends = self.spends.start().into_iter();
-        purchases.chain(spends.map(|(id, start)| (ContractKey::PspSpend(id), start))).collect()
+        let replaces = self
+            .replaces
+            .start()
+            .into_iter()
+            .map(|(id, start)| (ContractKey::PspReplace(id), start));
+        let spends =
+            self.spends.start().into_iter().map(|(id, start)| (ContractKey::PspSpend(id), start));
+        purchases.chain(replaces).chain(spends).collect()
     }
     pub fn request(&mut self) -> HashMap<ContractKey, Request> {
         let purchases = self.purchases.iter_mut().filter_map(|(id, purchase)| {
             Some((ContractKey::Psp(*id), purchase.instance.request()?))
         });
-        let spends = self.spends.request().into_iter();
-        purchases.chain(spends.map(|(id, request)| (ContractKey::PspSpend(id), request))).collect()
+        let replaces = self
+            .replaces
+            .request()
+            .into_iter()
+            .map(|(id, request)| (ContractKey::PspReplace(id), request));
+        let spends = self
+            .spends
+            .request()
+            .into_iter()
+            .map(|(id, request)| (ContractKey::PspSpend(id), request));
+        purchases.chain(replaces).chain(spends).collect()
     }
     pub async fn response<R: Resolver>(
         &mut self, resolver: &mut R, id: Id, response: Response,
@@ -337,6 +404,28 @@ impl PspWallet {
     ) -> Result<(), Error> {
         self.spends.response(resolver, id, response, &mut self.psp, |year, ()| keyset(year)).await
     }
+    //called by the wallet to roll over previous-year PSP notes, creates the replace contract and returns its location to hand to the SPI or None if there are none
+    pub fn roll_over(
+        &mut self, current_year: Year, issuer: PublicKey, spi: Name,
+    ) -> Result<Option<Location>, Error> {
+        let replaces = self.psp.roll_over(current_year, issuer, ());
+        if replaces.is_empty() {
+            return Ok(None);
+        }
+        let Ok(location) = self.replaces.create(ReplaceBatch { replaces: replaces.clone() }, spi)
+        else {
+            self.psp.cancel_replace(replaces);
+            return Err(Error::WrongRequest);
+        };
+        Ok(Some(location))
+    }
+    //called by the wallet with AIR's answer for one PSP replace, once the SPI's answer is confirmed unblinds the fresh notes into the purse and drops the replace
+    pub async fn replace_response<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response,
+        keyset: impl Fn(Year) -> Result<MintKeyset, Error>,
+    ) -> Result<(), Error> {
+        self.replaces.response(resolver, id, response, &mut self.psp, |year, ()| keyset(year)).await
+    }
 }
 
 //wallet side, ESP purse plus its exchange contracts, .exchange takes the PSP note out of the purse, builds the request and creates the contract
@@ -344,6 +433,7 @@ impl PspWallet {
 pub struct EspWallet {
     esp: Purse<EspNote>,
     exchanges: WalletContracts<EspExchangeRequest>,
+    replaces: WalletContracts<ReplaceBatch<EspNote>>,
 }
 
 impl EspWallet {
@@ -370,12 +460,27 @@ impl EspWallet {
         Ok(location)
     }
     pub fn start(&mut self) -> HashMap<ContractKey, Request> {
-        let exchanges = self.exchanges.start().into_iter();
-        exchanges.map(|(id, start)| (ContractKey::Esp(id), start)).collect()
+        let exchanges =
+            self.exchanges.start().into_iter().map(|(id, start)| (ContractKey::Esp(id), start));
+        let replaces = self
+            .replaces
+            .start()
+            .into_iter()
+            .map(|(id, start)| (ContractKey::EspReplace(id), start));
+        exchanges.chain(replaces).collect()
     }
     pub fn request(&mut self) -> HashMap<ContractKey, Request> {
-        let exchanges = self.exchanges.request().into_iter();
-        exchanges.map(|(id, request)| (ContractKey::Esp(id), request)).collect()
+        let exchanges = self
+            .exchanges
+            .request()
+            .into_iter()
+            .map(|(id, request)| (ContractKey::Esp(id), request));
+        let replaces = self
+            .replaces
+            .request()
+            .into_iter()
+            .map(|(id, request)| (ContractKey::EspReplace(id), request));
+        exchanges.chain(replaces).collect()
     }
     //called by the wallet with AIR's answer for one exchange, once the SPI's answer is confirmed unblinds the signed notes into the purse and drops the exchange
     pub async fn response<R: Resolver>(
@@ -384,6 +489,28 @@ impl EspWallet {
     ) -> Result<(), Error> {
         self.exchanges.response(resolver, id, response, &mut self.esp, keyset).await
     }
+    //called by the wallet to roll over previous-year ESP notes for a service, creates the replace contract and returns its location to hand to the SPI or None if there are none
+    pub fn roll_over(
+        &mut self, current_year: Year, issuer: PublicKey, service: PublicKey, spi: Name,
+    ) -> Result<Option<Location>, Error> {
+        let replaces = self.esp.roll_over(current_year, issuer, service);
+        if replaces.is_empty() {
+            return Ok(None);
+        }
+        let Ok(location) = self.replaces.create(ReplaceBatch { replaces: replaces.clone() }, spi)
+        else {
+            self.esp.cancel_replace(replaces);
+            return Err(Error::WrongRequest);
+        };
+        Ok(Some(location))
+    }
+    //called by the wallet with AIR's answer for one ESP replace, once the SPI's answer is confirmed unblinds the fresh notes into the purse and drops the replace
+    pub async fn replace_response<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response,
+        keyset: impl Fn(Year, Month) -> Result<MintKeyset, Error>,
+    ) -> Result<(), Error> {
+        self.replaces.response(resolver, id, response, &mut self.esp, keyset).await
+    }
 }
 
 //wallet side, FSP purse plus its exchange contracts, .exchange takes the ESP note out of the purse, builds the request and creates the contract
@@ -391,6 +518,7 @@ impl EspWallet {
 pub struct FspWallet {
     fsp: Purse<FspNote>,
     exchanges: WalletContracts<FspExchangeRequest>,
+    replaces: WalletContracts<ReplaceBatch<FspNote>>,
     spends: WalletContracts<SpendRequest<FspNote>>,
 }
 
@@ -416,16 +544,34 @@ impl FspWallet {
         Ok(location)
     }
     pub fn start(&mut self) -> HashMap<ContractKey, Request> {
-        let exchanges = self.exchanges.start().into_iter();
-        let exchanges = exchanges.map(|(id, start)| (ContractKey::Fsp(id), start));
-        let spends = self.spends.start().into_iter();
-        exchanges.chain(spends.map(|(id, start)| (ContractKey::FspSpend(id), start))).collect()
+        let exchanges =
+            self.exchanges.start().into_iter().map(|(id, start)| (ContractKey::Fsp(id), start));
+        let replaces = self
+            .replaces
+            .start()
+            .into_iter()
+            .map(|(id, start)| (ContractKey::FspReplace(id), start));
+        let spends =
+            self.spends.start().into_iter().map(|(id, start)| (ContractKey::FspSpend(id), start));
+        exchanges.chain(replaces).chain(spends).collect()
     }
     pub fn request(&mut self) -> HashMap<ContractKey, Request> {
-        let exchanges = self.exchanges.request().into_iter();
-        let exchanges = exchanges.map(|(id, request)| (ContractKey::Fsp(id), request));
-        let spends = self.spends.request().into_iter();
-        exchanges.chain(spends.map(|(id, request)| (ContractKey::FspSpend(id), request))).collect()
+        let exchanges = self
+            .exchanges
+            .request()
+            .into_iter()
+            .map(|(id, request)| (ContractKey::Fsp(id), request));
+        let replaces = self
+            .replaces
+            .request()
+            .into_iter()
+            .map(|(id, request)| (ContractKey::FspReplace(id), request));
+        let spends = self
+            .spends
+            .request()
+            .into_iter()
+            .map(|(id, request)| (ContractKey::FspSpend(id), request));
+        exchanges.chain(replaces).chain(spends).collect()
     }
     //called by the wallet with AIR's answer for one FSP exchange, once the ASO's answer is confirmed unblinds the signed notes into the purse and drops the exchange
     pub async fn response<R: Resolver>(
@@ -455,5 +601,27 @@ impl FspWallet {
         keyset: impl Fn(Year) -> Result<MintKeyset, Error>,
     ) -> Result<(), Error> {
         self.spends.response(resolver, id, response, &mut self.fsp, |year, ()| keyset(year)).await
+    }
+    //called by the wallet to roll over previous-year FSP notes for a service, creates the replace contract and returns its location to hand to the ASO or None if there are none
+    pub fn roll_over(
+        &mut self, current_year: Year, service: PublicKey, aso: Name,
+    ) -> Result<Option<Location>, Error> {
+        let replaces = self.fsp.roll_over(current_year, service, ());
+        if replaces.is_empty() {
+            return Ok(None);
+        }
+        let Ok(location) = self.replaces.create(ReplaceBatch { replaces: replaces.clone() }, aso)
+        else {
+            self.fsp.cancel_replace(replaces);
+            return Err(Error::WrongRequest);
+        };
+        Ok(Some(location))
+    }
+    //called by the wallet with AIR's answer for one FSP replace, once the ASO's answer is confirmed unblinds the fresh notes into the purse and drops the replace
+    pub async fn replace_response<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response,
+        keyset: impl Fn(Year) -> Result<MintKeyset, Error>,
+    ) -> Result<(), Error> {
+        self.replaces.response(resolver, id, response, &mut self.fsp, |year, ()| keyset(year)).await
     }
 }
