@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 
 use crate::bdhke::MintKeyset;
 use crate::mint::{Mint, Year};
-use crate::note::{Error, EspNote, Month, NoteRequest, NoteResponse, ReplaceRequest};
+use crate::note::{Error, EspNote, Month, NoteRequest, NoteResponse, PspNote, ReplaceRequest};
 use crate::psp::PspBurn;
 
 //1 PSP:10^11 ESP/FSP
@@ -20,6 +20,14 @@ pub struct EspExchangeRequest {
 }
 
 impl EspExchangeRequest {
+    pub(crate) fn new(
+        service: PublicKey, burned: &[PspNote], requests: Vec<NoteRequest<EspNote>>,
+    ) -> Self {
+        let mut exchange = Self { service, burns: Vec::new(), requests };
+        let digest = exchange.digest();
+        exchange.burns = burned.iter().map(|note| PspBurn::new(note, &digest)).collect();
+        exchange
+    }
     //called by the wallet and SPI, by the wallet when building an ESP exchange request, by the SPI when the request arrives
     //makes one 32-byte SHA-256 hash from a fixed tag, plus service key and each note request's digest, in order
     //each PSP burn signs the hash, tying the burns to the service and the requests

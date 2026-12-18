@@ -17,21 +17,27 @@ pub struct BtcPrice {
     pub cents: u64,
     pub timestamp: u64,
 }
-//PSP mints BTC price feed, 2 or 3 BtcPrice entries are required; Psp::set_rate reconciles them into the rate it stores
+//PSP mint's BTC price feed, built by BtcPrices::new from 2 or 3 non-zero BtcPrice entries; Psp::set_rate reconciles them into the rate it stores
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BtcPrices {
-    pub first: BtcPrice,
-    pub second: BtcPrice,
-    pub third: Option<BtcPrice>,
+    first: BtcPrice,
+    second: BtcPrice,
+    third: Option<BtcPrice>,
 }
 
 impl BtcPrices {
-    //drops prices that are 0, older than 120 secs. With 3 prices it takes median, with 2 it takes the average unless > 2% spread
-    pub fn reconcile(&self, now: u64) -> Result<u64, Error> {
+    pub fn new(prices: &[BtcPrice]) -> Option<Self> {
+        if !(2..=3).contains(&prices.len()) || prices.iter().any(|price| price.cents == 0) {
+            return None;
+        }
+        Some(Self { first: prices[0], second: prices[1], third: prices.get(2).copied() })
+    }
+    //called by Psp::set_rate; drops prices more than 120 secs from now. With 3 prices it takes the median, with 2 it takes the average unless > 2% spread (PriceRangeTooLarge), with fewer than 2 it returns ExpiredPrices
+    fn reconcile(&self, now: u64) -> Result<u64, SetRateError> {
         let mut usable: Vec<u64> = [Some(self.first), Some(self.second), self.third]
             .into_iter()
             .flatten()
-            .filter(|price| price.cents > 0 && price.timestamp.abs_diff(now) <= MAX_AGE_SECS)
+            .filter(|price| price.timestamp.abs_diff(now) <= MAX_AGE_SECS)
             .map(|price| price.cents)
             .collect();
         usable.sort_unstable();
@@ -41,12 +47,19 @@ impl BtcPrices {
                 if u128::from(high - low) * 10_000
                     > u128::from(low) * u128::from(MAX_SPREAD_BPS) =>
             {
-                Err(Error::PricesDisagree)
+                Err(SetRateError::PriceRangeTooLarge)
             }
             [low, high] => Ok(low + (high - low) / 2),
-            _ => Err(Error::TooFewPrices),
+            _ => Err(SetRateError::ExpiredPrices),
         }
     }
+}
+
+//returned by Psp::set_rate to the SPI when the rate can't be set: PriceRangeTooLarge when the two remaining quotes differ by more than 2%, ExpiredPrices when fewer than two quotes are within 120 secs; the SPI keeps the current rate and tries again
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetRateError {
+    PriceRangeTooLarge,
+    ExpiredPrices,
 }
 
 //wallet's claim public key is encrypted to the mint's key. Payload rides in a Bitcoin OP_RETURN
@@ -124,8 +137,8 @@ impl Psp {
     pub fn rotate_keysets(&mut self, year: Year) {
         self.mint.rotate_keysets(year);
     }
-    //SPI uses to set the psp price rate based on btc price feed
-    pub fn set_rate(&mut self, prices: &BtcPrices, now: u64) -> Result<(), Error> {
+    //SPI uses to set the psp price rate based on btc price feed; returns SetRateError if the quotes are too far apart or too many have expired
+    pub fn set_rate(&mut self, prices: &BtcPrices, now: u64) -> Result<(), SetRateError> {
         self.rate = Some(prices.reconcile(now)?);
         Ok(())
     }
@@ -172,14 +185,7 @@ impl Psp {
         self.processed.push(txid);
         let purchase_key = payload.open(&self.secret);
         let owed = purchase_key.is_ok() && cents >= MIN_PURCHASE_CENTS;
-        self.claims.push(Claim {
-            txid,
-            amount: cents / 10,
-            status: if owed { ClaimStatus::Unclaimed } else { ClaimStatus::Kept(now) },
-            last_chance: false,
-            open_until: now.saturating_add(CLAIM_WINDOW_SECS),
-            kept_cents: cents % 10,
-        });
+        self.claims.push(Claim::new(txid, cents, owed, now));
         let purchase_key = purchase_key?;
         if !owed {
             return Err(Error::BelowMinimum);
@@ -233,6 +239,19 @@ pub struct Claim {
     last_chance: bool,
     open_until: u64,
     kept_cents: u64,
+}
+
+impl Claim {
+    fn new(txid: [u8; 32], cents: u64, owed: bool, now: u64) -> Self {
+        Self {
+            txid,
+            amount: cents / 10,
+            status: if owed { ClaimStatus::Unclaimed } else { ClaimStatus::Kept(now) },
+            last_chance: false,
+            open_until: now.saturating_add(CLAIM_WINDOW_SECS),
+            kept_cents: cents % 10,
+        }
+    }
 }
 
 //mint's tracking status for each PSP purchase

@@ -19,15 +19,43 @@ use crate::note::{
     Error, EspNote, FspNote, Month, Note, NoteResponse, PendingNote, PspNote, Purse, ReplaceBatch,
     WithdrawRequest,
 };
-use crate::psp::{PspBurn, PspPurchaseRequest};
+use crate::psp::PspPurchaseRequest;
 
 const SPI_ADDRESS: &str = "bc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq9e75rs";
 
+//returned by Wallet::draft_purchase to the wallet app: the unsigned Bitcoin transaction it funds and broadcasts, plus the purchase key and PSP mint key the wallet keeps to record and claim the purchase
 #[derive(Clone, Debug)]
 pub struct PurchaseDraft {
     pub transaction: Transaction,
     pub purchase_key: Secret,
     pub psp_mint: PublicKey,
+}
+
+impl PurchaseDraft {
+    pub fn new(psp_mint: &PublicKey, sats: u64) -> Self {
+        let purchase_key = Secret::new();
+        let payload = PspPurchaseRequest::new(psp_mint, purchase_key.name());
+        let spi = SPI_ADDRESS
+            .parse::<Address<NetworkUnchecked>>()
+            .unwrap()
+            .require_network(Network::Bitcoin)
+            .unwrap();
+        let transaction = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: Vec::new(),
+            output: vec![
+                TxOut { value: Amount::from_sat(sats), script_pubkey: spi.script_pubkey() },
+                TxOut {
+                    value: Amount::ZERO,
+                    script_pubkey: ScriptBuf::new_op_return(
+                        PushBytesBuf::try_from(payload.0).unwrap(),
+                    ),
+                },
+            ],
+        };
+        Self { transaction, purchase_key, psp_mint: *psp_mint }
+    }
 }
 
 //tags an AIR contract id as a PSP claim, ESP exchange, FSP exchange, PSP/ESP/FSP replace or PSP/FSP spend, so one start/request/response covers every contract
@@ -251,6 +279,14 @@ struct PspPurchase {
 }
 
 impl PspPurchase {
+    fn new(draft: PurchaseDraft, txid: [u8; 32]) -> Self {
+        let location = ClaimContract::location(txid, draft.purchase_key.name());
+        Self {
+            issuer: draft.psp_mint,
+            pending: Vec::new(),
+            instance: Instance::receive(draft.purchase_key, location).unwrap(),
+        }
+    }
     //called after the mint sends the wallet its psppurchaseresponse, the wallet makes its psp claim requests
     fn answer(&mut self, denominations: Vec<Denomination>) -> Result<(), Error> {
         self.pending = denominations
@@ -296,40 +332,11 @@ pub struct PspWallet {
 impl PspWallet {
     //called by the wallet to start a psp purchase
     pub fn draft_purchase(&self, psp_mint: &PublicKey, sats: u64) -> PurchaseDraft {
-        let purchase_key = Secret::new();
-        let payload = PspPurchaseRequest::new(psp_mint, purchase_key.name());
-        let spi = SPI_ADDRESS
-            .parse::<Address<NetworkUnchecked>>()
-            .unwrap()
-            .require_network(Network::Bitcoin)
-            .unwrap();
-        let transaction = Transaction {
-            version: Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: Vec::new(),
-            output: vec![
-                TxOut { value: Amount::from_sat(sats), script_pubkey: spi.script_pubkey() },
-                TxOut {
-                    value: Amount::ZERO,
-                    script_pubkey: ScriptBuf::new_op_return(
-                        PushBytesBuf::try_from(payload.0).unwrap(),
-                    ),
-                },
-            ],
-        };
-        PurchaseDraft { transaction, purchase_key, psp_mint: *psp_mint }
+        PurchaseDraft::new(psp_mint, sats)
     }
     //called by the wallet after it funds the purchasedraft's transaction, records the txid so it can be logged before the transaction is broadcast
     pub fn record_purchase(&mut self, draft: PurchaseDraft, txid: [u8; 32]) {
-        let location = ClaimContract::location(txid, draft.purchase_key.name());
-        self.purchases.insert(
-            Id::from(txid),
-            PspPurchase {
-                issuer: draft.psp_mint,
-                pending: Vec::new(),
-                instance: Instance::receive(draft.purchase_key, location).unwrap(),
-            },
-        );
+        self.purchases.insert(Id::from(txid), PspPurchase::new(draft, txid));
     }
     pub fn start(&mut self) -> HashMap<ContractKey, Request> {
         let purchases = self
@@ -444,9 +451,7 @@ impl EspWallet {
     ) -> Result<Location, Error> {
         let burned: Vec<_> = psp.take(burn)?.into_iter().map(|response| response.note).collect();
         let requests = self.esp.request(amounts, service, issuer);
-        let mut exchange = EspExchangeRequest { service, burns: Vec::new(), requests };
-        let digest = exchange.digest();
-        exchange.burns = burned.iter().map(|note| PspBurn::new(note, &digest)).collect();
+        let exchange = EspExchangeRequest::new(service, &burned, requests);
         if let Err(error) = exchange.check() {
             self.esp.cancel(&exchange.requests);
             psp.add(burned);

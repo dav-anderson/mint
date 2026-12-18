@@ -23,8 +23,6 @@ pub enum Error {
     WrongAmount,
     WrongTxid,
     NoRate,
-    TooFewPrices,
-    PricesDisagree,
     Spent,
     Retired,
     Unknown,
