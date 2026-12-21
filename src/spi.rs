@@ -2,9 +2,7 @@ use air::{Contract, Id, Instance, Location, Request, Resolver, Response, Secret}
 
 use std::collections::HashMap;
 
-use crate::claim_contract::{
-    ClaimContract, ClaimState, ExchangeContract, ExchangeState, Instances, Refusal,
-};
+use crate::claim_contract::{ClaimContract, ClaimState, ExchangeContract, Instances};
 use crate::esp::{Esp, EspExchangeRequest};
 use crate::mint::SpendRequest;
 use crate::note::{Error, EspNote, PspNote, ReplaceBatch};
@@ -118,7 +116,7 @@ impl Spi {
             .map(|(id, request)| (ContractKey::PspSpend(id), request));
         claims.chain(exchanges).chain(psp_replaces).chain(esp_replaces).chain(spends).collect()
     }
-    //called by the SPI with AIR's answer for one contract, resends a rejected exchange post, signs a requested PSP claim, or signs a requested ESP exchange, burns the PSP and posts the answer or Refused on a mint error in the same step, or swaps a requested PSP or ESP replace batch and posts the answer or Refused on a mint error in the same step, or checks a requested PSP spend and posts the signed change or Refused on a mint error in the same step
+    //called by the SPI with AIR's answer for one contract, resends a rejected exchange post, signs a requested PSP claim, or signs a requested ESP exchange, burns the PSP and posts the answer or Refused on a mint error in the same step, or swaps a requested PSP or ESP replace batch and posts the answer or Refused on a mint error in the same step, or checks a requested PSP spend and posts the signed change or Refused on a mint error in the same step, and drops any contract once its terminal state is confirmed
     pub async fn response<R: Resolver>(
         &mut self, resolver: &mut R, key: ContractKey, response: Response, now: u64,
     ) -> Result<(), Error> {
@@ -126,6 +124,13 @@ impl Spi {
             ContractKey::Psp(id) => {
                 let claim = self.claims.get_mut(&id).ok_or(Error::UnknownClaim)?;
                 claim.response(resolver, response).await;
+                if matches!(
+                    claim.confirmed().map(ClaimContract::state),
+                    Some(ClaimState::Responses(_))
+                ) {
+                    self.claims.remove(&id);
+                    return Ok(());
+                }
                 if let Some((txid, ClaimState::Requests(requests))) =
                     claim.pending().map(|contract| (contract.txid(), contract.state()))
                 {
@@ -137,67 +142,39 @@ impl Spi {
                 Ok(())
             }
             ContractKey::Esp(id) => {
-                let exchange = self.exchanges.get_mut(&id).ok_or(Error::UnknownClaim)?;
-                let output = exchange.response(resolver, response).await;
-                ExchangeContract::resend_rejected(exchange, &output);
-                if let Some(ExchangeState::Requested(request)) =
-                    exchange.pending().map(ExchangeContract::state)
-                {
-                    let state = match self.esp.exchange(request, now).and_then(|responses| {
+                ExchangeContract::respond(&mut self.exchanges, id, resolver, response, |request| {
+                    self.esp.exchange(request, now).and_then(|responses| {
                         self.psp.burn(&request.burns, &request.digest())?;
                         Ok(responses)
-                    }) {
-                        Ok(signed) => ExchangeState::Answered(signed),
-                        Err(error) => ExchangeState::Refused(Refusal::try_from(error)?),
-                    };
-                    exchange.send(state).map_err(|()| Error::WrongRequest)?;
-                }
-                Ok(())
+                    })
+                })
+                .await
             }
             ContractKey::PspReplace(id) => {
-                let replace = self.psp_replaces.get_mut(&id).ok_or(Error::UnknownClaim)?;
-                let output = replace.response(resolver, response).await;
-                ExchangeContract::resend_rejected(replace, &output);
-                if let Some(ExchangeState::Requested(request)) =
-                    replace.pending().map(ExchangeContract::state)
-                {
-                    let state = match self.psp.replace(&request.replaces) {
-                        Ok(signed) => ExchangeState::Answered(signed),
-                        Err(error) => ExchangeState::Refused(Refusal::try_from(error)?),
-                    };
-                    replace.send(state).map_err(|()| Error::WrongRequest)?;
-                }
-                Ok(())
+                ExchangeContract::respond(
+                    &mut self.psp_replaces,
+                    id,
+                    resolver,
+                    response,
+                    |request| self.psp.replace(&request.replaces),
+                )
+                .await
             }
             ContractKey::EspReplace(id) => {
-                let replace = self.esp_replaces.get_mut(&id).ok_or(Error::UnknownClaim)?;
-                let output = replace.response(resolver, response).await;
-                ExchangeContract::resend_rejected(replace, &output);
-                if let Some(ExchangeState::Requested(request)) =
-                    replace.pending().map(ExchangeContract::state)
-                {
-                    let state = match self.esp.replace(&request.replaces) {
-                        Ok(signed) => ExchangeState::Answered(signed),
-                        Err(error) => ExchangeState::Refused(Refusal::try_from(error)?),
-                    };
-                    replace.send(state).map_err(|()| Error::WrongRequest)?;
-                }
-                Ok(())
+                ExchangeContract::respond(
+                    &mut self.esp_replaces,
+                    id,
+                    resolver,
+                    response,
+                    |request| self.esp.replace(&request.replaces),
+                )
+                .await
             }
             ContractKey::PspSpend(id) => {
-                let spend = self.spends.get_mut(&id).ok_or(Error::UnknownClaim)?;
-                let output = spend.response(resolver, response).await;
-                ExchangeContract::resend_rejected(spend, &output);
-                if let Some(ExchangeState::Requested(request)) =
-                    spend.pending().map(ExchangeContract::state)
-                {
-                    let state = match self.psp.process_spend(request) {
-                        Ok(signed) => ExchangeState::Answered(signed),
-                        Err(error) => ExchangeState::Refused(Refusal::try_from(error)?),
-                    };
-                    spend.send(state).map_err(|()| Error::WrongRequest)?;
-                }
-                Ok(())
+                ExchangeContract::respond(&mut self.spends, id, resolver, response, |request| {
+                    self.psp.process_spend(request)
+                })
+                .await
             }
             ContractKey::Fsp(_) | ContractKey::FspReplace(_) | ContractKey::FspSpend(_) => {
                 Err(Error::WrongRequest)

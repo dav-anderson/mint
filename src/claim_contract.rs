@@ -1,5 +1,5 @@
 use air::names::secp256k1::SecretKey;
-use air::{Contract, Id, Instance, Location, Metadata, Name, Output, Request};
+use air::{Contract, Id, Instance, Location, Metadata, Name, Output, Request, Resolver, Response};
 use serde::{Deserialize, Serialize};
 
 use std::collections::HashMap;
@@ -259,6 +259,34 @@ impl<X: Sent> ExchangeContract<X> {
         {
             let _ = instance.send(state);
         }
+    }
+    //returns true once the contract is in a terminal state (Answered or Refused) so the server can drop it
+    pub fn is_finished(&self) -> bool {
+        matches!(self.state, ExchangeState::Answered(_) | ExchangeState::Refused(_))
+    }
+    //called by the SPI and ASO with AIR's answer for a single-step exchange, replace or spend contract, resends a rejected post, drops the contract once Answered or Refused is confirmed, or handles a requested contract and posts Answered or Refused
+    pub async fn respond<
+        R: Resolver,
+        F: FnOnce(&X) -> Result<Vec<NoteResponse<X::Note>>, Error>,
+    >(
+        map: &mut HashMap<Id, Instance<Self>>, id: Id, resolver: &mut R, response: Response,
+        handle: F,
+    ) -> Result<(), Error> {
+        let instance = map.get_mut(&id).ok_or(Error::UnknownClaim)?;
+        let output = instance.response(resolver, response).await;
+        Self::resend_rejected(instance, &output);
+        if instance.confirmed().is_some_and(Self::is_finished) {
+            map.remove(&id);
+            return Ok(());
+        }
+        if let Some(ExchangeState::Requested(request)) = instance.pending().map(Self::state) {
+            let state = match handle(request) {
+                Ok(signed) => ExchangeState::Answered(signed),
+                Err(error) => ExchangeState::Refused(Refusal::try_from(error)?),
+            };
+            instance.send(state).map_err(|()| Error::WrongRequest)?;
+        }
+        Ok(())
     }
 }
 
