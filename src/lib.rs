@@ -5,6 +5,7 @@ mod bdhke;
 pub use bdhke::{BlindedSignature, Denomination, MintKeyset, Proof, SecretKeyset};
 
 mod claim_contract;
+pub use claim_contract::Refusal;
 
 mod esp;
 pub use esp::Esp;

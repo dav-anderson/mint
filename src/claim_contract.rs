@@ -1,5 +1,5 @@
 use air::names::secp256k1::SecretKey;
-use air::{Contract, Id, Instance, Location, Metadata, Name, Request};
+use air::{Contract, Id, Instance, Location, Metadata, Name, Output, Request};
 use serde::{Deserialize, Serialize};
 
 use std::collections::HashMap;
@@ -10,7 +10,9 @@ use crate::bdhke::Denomination;
 use crate::esp::EspExchangeRequest;
 use crate::fsp::FspExchangeRequest;
 use crate::mint::SpendRequest;
-use crate::note::{EspNote, FspNote, Note, NoteRequest, NoteResponse, PspNote, ReplaceBatch};
+use crate::note::{
+    Error, EspNote, FspNote, Note, NoteRequest, NoteResponse, PspNote, ReplaceBatch,
+};
 
 //only the claim owner may post requests, only the SPI may post responses
 #[derive(Clone, Debug, Hash, serde::Serialize, serde::Deserialize)]
@@ -90,12 +92,53 @@ impl ClaimContract {
     }
 }
 
+//reason carried in ExchangeState::Refused, sent by the SPI or ASO when rejecting an exchange, replace or spend, the wallet converts it back to an Error for its caller
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Refusal {
+    WrongAmount,
+    WrongRequest,
+    InvalidSignature,
+    Spent,
+    Unknown,
+    Retired,
+}
+
+impl TryFrom<Error> for Refusal {
+    type Error = Error;
+
+    fn try_from(error: Error) -> Result<Self, Self::Error> {
+        match error {
+            Error::WrongAmount => Ok(Self::WrongAmount),
+            Error::WrongRequest => Ok(Self::WrongRequest),
+            Error::InvalidSignature => Ok(Self::InvalidSignature),
+            Error::Spent => Ok(Self::Spent),
+            Error::Unknown => Ok(Self::Unknown),
+            Error::Retired => Ok(Self::Retired),
+            _ => Err(error),
+        }
+    }
+}
+
+impl From<Refusal> for Error {
+    fn from(reason: Refusal) -> Self {
+        match reason {
+            Refusal::WrongAmount => Self::WrongAmount,
+            Refusal::WrongRequest => Self::WrongRequest,
+            Refusal::InvalidSignature => Self::InvalidSignature,
+            Refusal::Spent => Self::Spent,
+            Refusal::Unknown => Self::Unknown,
+            Refusal::Retired => Self::Retired,
+        }
+    }
+}
+
 //returns the state of an fsp or esp exchange, psp, esp or fsp replace or psp or fsp spend contract
 #[derive(Clone, Debug, Hash, Serialize, Deserialize)]
 #[serde(bound = "X: Sent")]
 pub enum ExchangeState<X: Sent> {
     Requested(X),
     Answered(Vec<NoteResponse<X::Note>>),
+    Refused(Refusal),
 }
 
 //AIR contract that carries an fsp or esp exchange, a psp, esp or fsp replace or a psp or fsp spend
@@ -176,13 +219,18 @@ impl<X: Sent> Contract for ExchangeContract<X> {
     fn init(init: Self::Init, _: Metadata) -> Self {
         ExchangeContract { server: init.0, state: ExchangeState::Requested(init.1) }
     }
-    //moves requested to answered after server signs it, returns response to wallet
+    //moves requested to answered or refused after server signs it, returns response to wallet
     fn apply(&mut self, message: Self::Message, metadata: Metadata) -> Self::Result {
         let result = match (&self.state, &message) {
             (ExchangeState::Requested(_), ExchangeState::Answered(responses))
                 if metadata.signer == self.server =>
             {
                 Some(responses.clone())
+            }
+            (ExchangeState::Requested(_), ExchangeState::Refused(_))
+                if metadata.signer == self.server =>
+            {
+                None
             }
             _ => return Err(()),
         };
@@ -195,6 +243,22 @@ impl<X: Sent> ExchangeContract<X> {
     //get an exchange's current state
     pub fn state(&self) -> &ExchangeState<X> {
         &self.state
+    }
+    //called by the SPI and ASO after Instance::response, if AIR rejected an Answered or Refused post while the contract is still Requested, re-queues that pending state
+    pub fn resend_rejected(
+        instance: &mut Instance<Self>, output: &Output<<Self as Contract>::Result>,
+    ) {
+        if !matches!(output, Output::Garbage) {
+            return;
+        }
+        if !matches!(instance.confirmed().map(Self::state), Some(ExchangeState::Requested(_))) {
+            return;
+        }
+        if let Some(state @ (ExchangeState::Answered(_) | ExchangeState::Refused(_))) =
+            instance.pending().map(Self::state).cloned()
+        {
+            let _ = instance.send(state);
+        }
     }
 }
 

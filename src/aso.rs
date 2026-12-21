@@ -1,13 +1,17 @@
-use air::{Contract, Id, Instance, Location, Name, Request, Resolver, Response, Secret};
+use air::{Contract, Id, Instance, Location, Name, Output, Request, Resolver, Response, Secret};
+use secp256k1::PublicKey;
 
 use std::collections::HashMap;
 
 use crate::bdhke::MintKeyset;
-use crate::claim_contract::{ExchangeContract, ExchangeState, Instances};
+use crate::claim_contract::{ExchangeContract, ExchangeState, Instances, Refusal};
 use crate::fsp::{Fsp, FspExchangeRequest};
 use crate::mint::{SpendRequest, Year};
 use crate::note::{Error, EspNote, FspNote, Month, ReplaceBatch};
 use crate::wallet::{ContractKey, Wallet};
+
+//ASO's outgoing ESP replace contract with the SPI, paired with the pending ESP blind points to cancel on refusal
+type PendingEspReplace = (Instance<ExchangeContract<ReplaceBatch<EspNote>>>, Vec<PublicKey>);
 
 //Fsp mint service & its ecash wallet
 #[derive(Debug)]
@@ -16,7 +20,7 @@ pub struct Aso {
     pub wallet: Wallet,
     secret: Secret,
     exchanges: HashMap<Id, Instance<ExchangeContract<FspExchangeRequest>>>,
-    esp_replaces: HashMap<Id, Instance<ExchangeContract<ReplaceBatch<EspNote>>>>,
+    esp_replaces: HashMap<Id, PendingEspReplace>,
     fsp_replaces: HashMap<Id, Instance<ExchangeContract<ReplaceBatch<FspNote>>>>,
     spends: HashMap<Id, Instance<ExchangeContract<SpendRequest<FspNote>>>>,
 }
@@ -57,9 +61,8 @@ impl Aso {
             self.exchanges.start().into_iter().map(|(id, start)| (ContractKey::Fsp(id), start));
         let esp_replaces = self
             .esp_replaces
-            .start()
-            .into_iter()
-            .map(|(id, start)| (ContractKey::EspReplace(id), start));
+            .iter_mut()
+            .map(|(id, (replace, _))| (ContractKey::EspReplace(*id), replace.start()));
         let fsp_replaces = self
             .fsp_replaces
             .start()
@@ -75,11 +78,9 @@ impl Aso {
             .request()
             .into_iter()
             .map(|(id, request)| (ContractKey::Fsp(id), request));
-        let esp_replaces = self
-            .esp_replaces
-            .request()
-            .into_iter()
-            .map(|(id, request)| (ContractKey::EspReplace(id), request));
+        let esp_replaces = self.esp_replaces.iter_mut().filter_map(|(id, (replace, _))| {
+            Some((ContractKey::EspReplace(*id), replace.request()?))
+        });
         let fsp_replaces = self
             .fsp_replaces
             .request()
@@ -92,7 +93,7 @@ impl Aso {
             .map(|(id, request)| (ContractKey::FspSpend(id), request));
         exchanges.chain(esp_replaces).chain(fsp_replaces).chain(spends).collect()
     }
-    //called by the ASO with AIR's answer for one contract, starts the ESP replace with the SPI for a requested FSP exchange, or once the SPI answers signs the FSP and posts it to the user, or swaps a requested FSP replace batch and posts the answer in the same step, or checks a requested FSP spend and posts the signed change in the same step
+    //called by the ASO with AIR's answer for one contract, resends a rejected post, starts the ESP replace with the SPI for a requested FSP exchange or posts Refused for a bad request, rolling back the pending exchange if starting the SPI replace fails, or once the SPI answers signs the FSP and posts it to the user, or when the SPI refuses or AIR rejects Init cancels the pending ESP and forwards the refusal to the user, or swaps a requested FSP replace batch and posts the answer or Refused in the same step, or checks a requested FSP spend and posts the signed change or Refused in the same step
     pub async fn response<R: Resolver>(
         &mut self, resolver: &mut R, key: ContractKey, response: Response, spi: Name,
         esp_keyset: impl Fn(Year, Month) -> Result<MintKeyset, Error>,
@@ -100,7 +101,8 @@ impl Aso {
         match key {
             ContractKey::Fsp(id) => {
                 let exchange = self.exchanges.get_mut(&id).ok_or(Error::UnknownClaim)?;
-                exchange.response(resolver, response).await;
+                let output = exchange.response(resolver, response).await;
+                ExchangeContract::resend_rejected(exchange, &output);
                 let Some(ExchangeState::Requested(request)) =
                     exchange.pending().map(ExchangeContract::state)
                 else {
@@ -110,52 +112,85 @@ impl Aso {
                     return Ok(None);
                 }
                 let esp = self.wallet.esp_purse();
-                let replaces = self.fsp.exchange(id, esp, request.clone())?;
-                let replace = Instance::new(self.secret.clone(), (spi, ReplaceBatch { replaces }))
-                    .map_err(|_| Error::WrongRequest)?;
+                let replaces = match self.fsp.exchange(id, esp, request.clone()) {
+                    Ok(replaces) => replaces,
+                    Err(error) => {
+                        let reason = Refusal::try_from(error)?;
+                        exchange
+                            .send(ExchangeState::Refused(reason))
+                            .map_err(|()| Error::WrongRequest)?;
+                        return Ok(None);
+                    }
+                };
+                let points: Vec<_> = replaces.iter().map(|replace| replace.request.point).collect();
+                let Ok(replace) =
+                    Instance::new(self.secret.clone(), (spi, ReplaceBatch { replaces }))
+                else {
+                    self.fsp.cancel(id, esp, &points);
+                    return Err(Error::WrongRequest);
+                };
                 let location = *replace.location();
-                self.esp_replaces.insert(id, replace);
+                self.esp_replaces.insert(id, (replace, points));
                 Ok(Some(location))
             }
             ContractKey::EspReplace(id) => {
-                let replace = self.esp_replaces.get_mut(&id).ok_or(Error::UnknownClaim)?;
-                replace.response(resolver, response).await;
-                if let Some(ExchangeState::Answered(responses)) =
+                let (replace, _) = self.esp_replaces.get_mut(&id).ok_or(Error::UnknownClaim)?;
+                let output = replace.response(resolver, response).await;
+                let state = if output == Output::Garbage && replace.confirmed().is_none() {
+                    Some(ExchangeState::Refused(Refusal::WrongRequest))
+                } else {
                     replace.confirmed().map(ExchangeContract::state).cloned()
-                {
-                    let exchange = self.exchanges.get_mut(&id).ok_or(Error::UnknownClaim)?;
-                    let esp = self.wallet.esp_purse();
-                    let signed = self.fsp.complete(id, esp, responses, esp_keyset)?;
-                    exchange
-                        .send(ExchangeState::Answered(signed))
-                        .map_err(|()| Error::WrongRequest)?;
-                    self.esp_replaces.remove(&id);
+                };
+                match state {
+                    Some(ExchangeState::Answered(responses)) => {
+                        let exchange = self.exchanges.get_mut(&id).ok_or(Error::UnknownClaim)?;
+                        let esp = self.wallet.esp_purse();
+                        let signed = self.fsp.complete(id, esp, responses, esp_keyset)?;
+                        exchange
+                            .send(ExchangeState::Answered(signed))
+                            .map_err(|()| Error::WrongRequest)?;
+                        self.esp_replaces.remove(&id);
+                    }
+                    Some(ExchangeState::Refused(reason)) => {
+                        let exchange = self.exchanges.get_mut(&id).ok_or(Error::UnknownClaim)?;
+                        let (_, points) = self.esp_replaces.remove(&id).unwrap();
+                        let esp = self.wallet.esp_purse();
+                        self.fsp.cancel(id, esp, &points);
+                        exchange
+                            .send(ExchangeState::Refused(reason))
+                            .map_err(|()| Error::WrongRequest)?;
+                    }
+                    _ => {}
                 }
                 Ok(None)
             }
             ContractKey::FspReplace(id) => {
                 let replace = self.fsp_replaces.get_mut(&id).ok_or(Error::UnknownClaim)?;
-                replace.response(resolver, response).await;
+                let output = replace.response(resolver, response).await;
+                ExchangeContract::resend_rejected(replace, &output);
                 if let Some(ExchangeState::Requested(request)) =
                     replace.pending().map(ExchangeContract::state)
                 {
-                    let responses = self.fsp.replace(&request.replaces)?;
-                    replace
-                        .send(ExchangeState::Answered(responses))
-                        .map_err(|()| Error::WrongRequest)?;
+                    let state = match self.fsp.replace(&request.replaces) {
+                        Ok(signed) => ExchangeState::Answered(signed),
+                        Err(error) => ExchangeState::Refused(Refusal::try_from(error)?),
+                    };
+                    replace.send(state).map_err(|()| Error::WrongRequest)?;
                 }
                 Ok(None)
             }
             ContractKey::FspSpend(id) => {
                 let spend = self.spends.get_mut(&id).ok_or(Error::UnknownClaim)?;
-                spend.response(resolver, response).await;
+                let output = spend.response(resolver, response).await;
+                ExchangeContract::resend_rejected(spend, &output);
                 if let Some(ExchangeState::Requested(request)) =
                     spend.pending().map(ExchangeContract::state)
                 {
-                    let responses = self.fsp.process_spend(request)?;
-                    spend
-                        .send(ExchangeState::Answered(responses))
-                        .map_err(|()| Error::WrongRequest)?;
+                    let state = match self.fsp.process_spend(request) {
+                        Ok(signed) => ExchangeState::Answered(signed),
+                        Err(error) => ExchangeState::Refused(Refusal::try_from(error)?),
+                    };
+                    spend.send(state).map_err(|()| Error::WrongRequest)?;
                 }
                 Ok(None)
             }

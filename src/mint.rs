@@ -9,6 +9,26 @@ use crate::note::{Error, Note, NoteRequest, NoteResponse, ReplaceRequest, Withdr
 )]
 pub struct Year(pub u16);
 
+impl Year {
+    pub fn new(now: u64) -> Self {
+        let days = now / 86_400 + 719_468;
+        let day_of_era = days % 146_097;
+        let year_of_era =
+            (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+        let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+        let year = days / 146_097 * 400 + year_of_era + u64::from(day_of_year >= 306);
+        Self(u16::try_from(year).unwrap_or(u16::MAX))
+    }
+    //called by the sub-wallet drop_retired methods, returns the UTC Jan 1 00:00 Unix timestamp used for the 1-hour rollover grace check
+    pub fn start(&self) -> u64 {
+        let year = u64::from(self.0).saturating_sub(1);
+        let era = year / 400;
+        let year_of_era = year % 400;
+        let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + 306;
+        (era * 146_097 + day_of_era).saturating_sub(719_468) * 86_400
+    }
+}
+
 //users wallet builds this in purse::spend, through pspwallet::spend or fspwallet::spend, and sends it in a spend contract, the mint handles it in mint::process_spend and posts the change
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(bound(serialize = "N: serde::Serialize, N::RequestTerms: serde::Serialize"))]
@@ -119,16 +139,17 @@ impl Mint {
         let paid = spent.checked_sub(u128::from(request.amount)).ok_or(Error::WrongAmount)?;
         NoteRequest::check_total(&request.change, paid)?;
         self.check(&request.change)?;
-        //checks the paid notes belong to the mint, are correctly signed and unspent, then marks them spent before signing the change
+        //checks the paid notes belong to the mint, then signs the change before consume_notes checks they are validly signed and unspent and marks them spent
         if notes.iter().any(|note| note.issuer() != self.issuer) {
             return Err(Error::WrongRequest);
         }
+        let change = self.sign(&request.change, label, terms)?;
         let inputs: Vec<_> = notes
             .iter()
             .map(|note| (note.year(), note.amount(), note.signature(), note.public_key()))
             .collect();
         self.consume_notes(&inputs, label)?;
-        self.sign(&request.change, label, terms)
+        Ok(change)
     }
     //swaps a batch of old notes for new notes all or nothing, every note is checked and signed before any is marked spent
     pub fn replace<N: Note>(

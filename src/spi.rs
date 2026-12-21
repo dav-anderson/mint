@@ -3,7 +3,7 @@ use air::{Contract, Id, Instance, Location, Request, Resolver, Response, Secret}
 use std::collections::HashMap;
 
 use crate::claim_contract::{
-    ClaimContract, ClaimState, ExchangeContract, ExchangeState, Instances,
+    ClaimContract, ClaimState, ExchangeContract, ExchangeState, Instances, Refusal,
 };
 use crate::esp::{Esp, EspExchangeRequest};
 use crate::mint::SpendRequest;
@@ -118,7 +118,7 @@ impl Spi {
             .map(|(id, request)| (ContractKey::PspSpend(id), request));
         claims.chain(exchanges).chain(psp_replaces).chain(esp_replaces).chain(spends).collect()
     }
-    //called by the SPI with AIR's answer for one contract, signs a requested PSP claim, or signs a requested ESP exchange, burns the PSP and posts the answer in the same step, or swaps a requested PSP or ESP replace batch and posts the answer in the same step, or checks a requested PSP spend and posts the signed change in the same step
+    //called by the SPI with AIR's answer for one contract, resends a rejected exchange post, signs a requested PSP claim, or signs a requested ESP exchange, burns the PSP and posts the answer or Refused on a mint error in the same step, or swaps a requested PSP or ESP replace batch and posts the answer or Refused on a mint error in the same step, or checks a requested PSP spend and posts the signed change or Refused on a mint error in the same step
     pub async fn response<R: Resolver>(
         &mut self, resolver: &mut R, key: ContractKey, response: Response, now: u64,
     ) -> Result<(), Error> {
@@ -138,54 +138,64 @@ impl Spi {
             }
             ContractKey::Esp(id) => {
                 let exchange = self.exchanges.get_mut(&id).ok_or(Error::UnknownClaim)?;
-                exchange.response(resolver, response).await;
+                let output = exchange.response(resolver, response).await;
+                ExchangeContract::resend_rejected(exchange, &output);
                 if let Some(ExchangeState::Requested(request)) =
                     exchange.pending().map(ExchangeContract::state)
                 {
-                    let responses = self.esp.exchange(request, now)?;
-                    self.psp.burn(&request.burns, &request.digest())?;
-                    exchange
-                        .send(ExchangeState::Answered(responses))
-                        .map_err(|()| Error::WrongRequest)?;
+                    let state = match self.esp.exchange(request, now).and_then(|responses| {
+                        self.psp.burn(&request.burns, &request.digest())?;
+                        Ok(responses)
+                    }) {
+                        Ok(signed) => ExchangeState::Answered(signed),
+                        Err(error) => ExchangeState::Refused(Refusal::try_from(error)?),
+                    };
+                    exchange.send(state).map_err(|()| Error::WrongRequest)?;
                 }
                 Ok(())
             }
             ContractKey::PspReplace(id) => {
                 let replace = self.psp_replaces.get_mut(&id).ok_or(Error::UnknownClaim)?;
-                replace.response(resolver, response).await;
+                let output = replace.response(resolver, response).await;
+                ExchangeContract::resend_rejected(replace, &output);
                 if let Some(ExchangeState::Requested(request)) =
                     replace.pending().map(ExchangeContract::state)
                 {
-                    let responses = self.psp.replace(&request.replaces)?;
-                    replace
-                        .send(ExchangeState::Answered(responses))
-                        .map_err(|()| Error::WrongRequest)?;
+                    let state = match self.psp.replace(&request.replaces) {
+                        Ok(signed) => ExchangeState::Answered(signed),
+                        Err(error) => ExchangeState::Refused(Refusal::try_from(error)?),
+                    };
+                    replace.send(state).map_err(|()| Error::WrongRequest)?;
                 }
                 Ok(())
             }
             ContractKey::EspReplace(id) => {
                 let replace = self.esp_replaces.get_mut(&id).ok_or(Error::UnknownClaim)?;
-                replace.response(resolver, response).await;
+                let output = replace.response(resolver, response).await;
+                ExchangeContract::resend_rejected(replace, &output);
                 if let Some(ExchangeState::Requested(request)) =
                     replace.pending().map(ExchangeContract::state)
                 {
-                    let responses = self.esp.replace(&request.replaces)?;
-                    replace
-                        .send(ExchangeState::Answered(responses))
-                        .map_err(|()| Error::WrongRequest)?;
+                    let state = match self.esp.replace(&request.replaces) {
+                        Ok(signed) => ExchangeState::Answered(signed),
+                        Err(error) => ExchangeState::Refused(Refusal::try_from(error)?),
+                    };
+                    replace.send(state).map_err(|()| Error::WrongRequest)?;
                 }
                 Ok(())
             }
             ContractKey::PspSpend(id) => {
                 let spend = self.spends.get_mut(&id).ok_or(Error::UnknownClaim)?;
-                spend.response(resolver, response).await;
+                let output = spend.response(resolver, response).await;
+                ExchangeContract::resend_rejected(spend, &output);
                 if let Some(ExchangeState::Requested(request)) =
                     spend.pending().map(ExchangeContract::state)
                 {
-                    let responses = self.psp.process_spend(request)?;
-                    spend
-                        .send(ExchangeState::Answered(responses))
-                        .map_err(|()| Error::WrongRequest)?;
+                    let state = match self.psp.process_spend(request) {
+                        Ok(signed) => ExchangeState::Answered(signed),
+                        Err(error) => ExchangeState::Refused(Refusal::try_from(error)?),
+                    };
+                    spend.send(state).map_err(|()| Error::WrongRequest)?;
                 }
                 Ok(())
             }

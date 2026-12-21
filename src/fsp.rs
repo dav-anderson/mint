@@ -69,6 +69,11 @@ impl Fsp {
     pub fn is_pending(&self, id: Id) -> bool {
         self.pending.contains_key(&id)
     }
+    //called by Aso::response when starting the SPI replace fails, when the SPI refuses, or when AIR rejects Init, removes the pending exchange and cancels the ASO's pending ESP points
+    pub fn cancel(&mut self, id: Id, esp: &mut Purse<EspNote>, points: &[PublicKey]) {
+        self.pending.remove(&id);
+        esp.cancel_points(points);
+    }
     //called by the FSP mint inside the ASO, after the SPI answers the replace contract, signs the user's FSP for that contract id
     pub fn complete(
         &mut self, id: Id, esp: &mut Purse<EspNote>, responses: Vec<NoteResponse<EspNote>>,

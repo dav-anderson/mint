@@ -333,6 +333,17 @@ impl<N: Note> ReplaceRequest<N> {
         }
         Ok(self.request.complete(sign_keys, year, self.issued))
     }
+    //called by Purse::cancel_replace and the wallet when tracking a rollover, rebuilds the original note from a replace request
+    pub fn note(&self) -> N {
+        let base = BaseNote::new(
+            self.request.amount,
+            self.request.issuer,
+            self.year,
+            self.signature,
+            self.spend_secret,
+        );
+        N::new(base, self.request.terms, self.issued)
+    }
 }
 
 //batch of replace requests sent to a mint in a replace contract, the mint checks and swaps every note all or nothing and posts the signed replacements
@@ -472,23 +483,9 @@ impl<N: Note> Purse<N> {
     }
     //called by the wallet when a replace contract fails to start, drops its pending notes and puts the original notes back in the purse
     pub fn cancel_replace(&mut self, replaces: Vec<ReplaceRequest<N>>) {
-        self.pending.retain(|pending| {
-            !replaces.iter().any(|replace| replace.request.point == pending.point())
-        });
-        let notes = replaces
-            .into_iter()
-            .map(|replace| {
-                let base = BaseNote::new(
-                    replace.request.amount,
-                    replace.request.issuer,
-                    replace.year,
-                    replace.signature,
-                    replace.spend_secret,
-                );
-                N::new(base, replace.request.terms, replace.issued)
-            })
-            .collect();
-        self.add(notes);
+        let points: Vec<_> = replaces.iter().map(|replace| replace.request.point).collect();
+        self.cancel_points(&points);
+        self.add(replaces.iter().map(ReplaceRequest::note).collect());
     }
     //called by the wallet to create a new noterequest and build the pendingnotes that remain in the purse
     pub fn request(
@@ -500,10 +497,14 @@ impl<N: Note> Purse<N> {
         self.pending.extend(pending);
         requests
     }
+    //called by Purse::cancel, Purse::cancel_replace, Fsp::cancel and WalletContracts, drops the pending notes whose blind points match
+    pub fn cancel_points(&mut self, points: &[PublicKey]) {
+        self.pending.retain(|pending| !points.contains(&pending.point()))
+    }
     //called by the wallet when an exchange fails before its contract exists, drops the pending notes made for that exchange's requests
     pub fn cancel(&mut self, requests: &[NoteRequest<N>]) {
-        self.pending
-            .retain(|pending| !requests.iter().any(|request| request.point == pending.point()))
+        let points: Vec<_> = requests.iter().map(|request| request.point).collect();
+        self.cancel_points(&points);
     }
     //called by pspwallet::spend and fspwallet::spend, takes the notes out of the purse, builds the change requests and returns the spendrequest
     pub fn spend(
