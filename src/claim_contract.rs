@@ -1,5 +1,6 @@
 use air::names::secp256k1::SecretKey;
 use air::{Contract, Id, Instance, Location, Metadata, Name, Output, Request, Resolver, Response};
+use secp256k1::PublicKey;
 use serde::{Deserialize, Serialize};
 
 use std::collections::HashMap;
@@ -92,13 +93,13 @@ impl ClaimContract {
     }
 }
 
-//reason carried in ExchangeState::Refused, sent by the SPI or ASO when rejecting an exchange, replace or spend, the wallet converts it back to an Error for its caller
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+//reason carried in ExchangeState::Refused, sent by the SPI or ASO when rejecting an exchange, replace or spend, Spent names the public keys of the spent notes, the wallet converts it back to an Error for its caller
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Refusal {
     WrongAmount,
     WrongRequest,
     InvalidSignature,
-    Spent,
+    Spent(Vec<PublicKey>),
     Unknown,
     Retired,
 }
@@ -111,7 +112,7 @@ impl TryFrom<Error> for Refusal {
             Error::WrongAmount => Ok(Self::WrongAmount),
             Error::WrongRequest => Ok(Self::WrongRequest),
             Error::InvalidSignature => Ok(Self::InvalidSignature),
-            Error::Spent => Ok(Self::Spent),
+            Error::Spent(keys) => Ok(Self::Spent(keys)),
             Error::Unknown => Ok(Self::Unknown),
             Error::Retired => Ok(Self::Retired),
             _ => Err(error),
@@ -125,7 +126,7 @@ impl From<Refusal> for Error {
             Refusal::WrongAmount => Self::WrongAmount,
             Refusal::WrongRequest => Self::WrongRequest,
             Refusal::InvalidSignature => Self::InvalidSignature,
-            Refusal::Spent => Self::Spent,
+            Refusal::Spent(keys) => Self::Spent(keys),
             Refusal::Unknown => Self::Unknown,
             Refusal::Retired => Self::Retired,
         }

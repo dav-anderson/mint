@@ -9,7 +9,7 @@ use crate::bdhke::{BlindedMessage, BlindedSignature, Denomination, MintKeyset, S
 use crate::mint::{SpendRequest, Year};
 
 //global error types
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidProof,
     InvalidSignature,
@@ -23,7 +23,8 @@ pub enum Error {
     WrongAmount,
     WrongTxid,
     NoRate,
-    Spent,
+    Spent(Vec<PublicKey>),
+    WrongRefusal,
     Retired,
     Unknown,
 }
@@ -401,16 +402,17 @@ impl<N: Note> PendingNote<N> {
     }
 }
 
-//a structure for holding settled and pending notes of a particular kind
+//a structure for holding settled, pending and spent notes of a particular kind, spent notes are kept aside so they are not spent again
 #[derive(Debug)]
 pub struct Purse<N: Note> {
     notes: Vec<N>,
     pending: Vec<PendingNote<N>>,
+    spent: Vec<N>,
 }
 
 impl<N: Note> Default for Purse<N> {
     fn default() -> Self {
-        Self { notes: Vec::new(), pending: Vec::new() }
+        Self { notes: Vec::new(), pending: Vec::new(), spent: Vec::new() }
     }
 }
 
@@ -418,9 +420,29 @@ impl<N: Note> Purse<N> {
     pub fn notes(&self) -> &[N] {
         &self.notes
     }
+    //getter for the notes the mint named as spent, kept aside so they are not picked for payment
+    pub fn spent(&self) -> &[N] {
+        &self.spent
+    }
     //add finished notes to the purse
     pub fn add(&mut self, notes: Vec<N>) {
         self.notes.extend(notes)
+    }
+    //called by WalletContracts on refusal or rejected Init, puts the paid notes back in the purse, or on a Spent refusal moves the named notes to spent, returning WrongRefusal if the refusal is empty or names notes that were not paid
+    pub fn restore(&mut self, error: Error, paid: Vec<N>) -> Error {
+        let Error::Spent(keys) = error else {
+            self.add(paid);
+            return error;
+        };
+        let (named, unnamed): (Vec<_>, Vec<_>) =
+            paid.into_iter().partition(|note| keys.contains(&note.base().public_key()));
+        self.add(unnamed);
+        if keys.is_empty() || named.len() != keys.len() {
+            self.add(named);
+            return Error::WrongRefusal;
+        }
+        self.spent.extend(named);
+        Error::Spent(keys)
     }
 
     pub fn pending(&self) -> &[PendingNote<N>] {
@@ -459,13 +481,14 @@ impl<N: Note> Purse<N> {
     pub fn accept_spend(&mut self, response: WithdrawResponse<N>) -> ReplaceRequest<N> {
         self.replace_note(response.note)
     }
-    //called by the wallet on year rollover, removes notes older than the previous year from the purse and returns them as lost to expiry
+    //called by the wallet on year rollover, removes notes older than the previous year from the purse and returns them as lost to expiry, also drops retired notes from spent without returning them
     pub fn drop_retired(&mut self, current_year: Year) -> Vec<N> {
         let cutoff = current_year.0.saturating_sub(1);
         let (retired, kept) = std::mem::take(&mut self.notes)
             .into_iter()
             .partition(|note| note.base().year().0 < cutoff);
         self.notes = kept;
+        self.spent.retain(|note| note.base().year().0 >= cutoff);
         retired
     }
     //called by the wallet on year rollover, takes previous-year notes matching the issuer and terms, holds their pending notes and returns their replace requests

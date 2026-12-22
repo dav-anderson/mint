@@ -46,16 +46,13 @@ pub struct SpendRequest<N: Note> {
 pub struct Spent(Vec<PublicKey>);
 
 impl Spent {
-    //check a note against the spent list, called before accepting a note for payment, burn or swap
-    pub fn check(&self, keys: &[PublicKey]) -> Result<(), Error> {
-        if keys
-            .iter()
+    //called by Mint::check_spent, returns every key already in the spent list or repeated earlier in the batch, checked before accepting a note for payment, burn or swap
+    pub fn check(&self, keys: &[PublicKey]) -> Vec<PublicKey> {
+        keys.iter()
             .enumerate()
-            .any(|(index, key)| self.0.contains(key) || keys[..index].contains(key))
-        {
-            return Err(Error::Spent);
-        }
-        Ok(())
+            .filter(|&(index, key)| self.0.contains(key) || keys[..index].contains(key))
+            .map(|(_, key)| *key)
+            .collect()
     }
     //pushes the key for a spent note into the spent list
     pub fn record(&mut self, keys: impl IntoIterator<Item = PublicKey>) {
@@ -190,7 +187,7 @@ impl Mint {
         let label = [&year.0.to_be_bytes()[..], label].concat();
         Ok(SecretKeyset::derive(&self.master, &label))
     }
-    //called by Mint::consume_notes and Mint::replace, checks each note's year is active and checks the batch against the current and previous year spent lists
+    //called by Mint::consume_notes and Mint::replace, checks each note's year is active and returns Spent naming every key already spent in the current or previous year spent list
     fn check_spent(&self, notes: &[(Year, PublicKey)]) -> Result<(), Error> {
         let mut current = Vec::new();
         let mut previous = Vec::new();
@@ -207,8 +204,12 @@ impl Mint {
                 previous.push(key);
             }
         }
-        self.current_year_spent.check(&current)?;
-        self.previous_year_spent.check(&previous)
+        let mut all = self.current_year_spent.check(&current);
+        all.extend(self.previous_year_spent.check(&previous));
+        if !all.is_empty() {
+            return Err(Error::Spent(all));
+        }
+        Ok(())
     }
     //called by Mint::consume_notes and Mint::replace after checks pass, appends each note's public key to the current or previous year spent list
     fn mark_spent(&mut self, notes: Vec<(Year, PublicKey)>) {

@@ -84,7 +84,7 @@ impl<X: Sent, P: Note> InFlight<X, P> {
     }
 }
 
-//wallet side map of the AIR exchange contracts of one request type, creates them, lists their AIR requests and, once an answer is confirmed, unblinds the signed notes into the purse and drops the contract, or on Refused or rejected Init rolls back the paid notes and pending points, and sweeps retired in-flight contracts
+//wallet side map of the AIR exchange contracts of one request type, creates them, lists their AIR requests and, once an answer is confirmed, unblinds the signed notes into the purse and drops the contract, or on Refused or rejected Init restores the paid notes through Purse::restore, setting aside notes named as spent, cancels the pending points, and sweeps retired in-flight contracts
 #[derive(Debug)]
 struct WalletContracts<X: Sent, P: Note> {
     contracts: HashMap<Id, InFlight<X, P>>,
@@ -123,8 +123,7 @@ impl<X: Sent, P: Note> WalletContracts<X, P> {
         if let Some((error, paid)) =
             self.handle_response(resolver, id, response, target, keyset).await?
         {
-            source.add(paid);
-            return Err(error);
+            return Err(source.restore(error, paid));
         }
         Ok(())
     }
@@ -194,8 +193,7 @@ impl<X: Sent> WalletContracts<X, X::Note> {
         if let Some((error, paid)) =
             self.handle_response(resolver, id, response, purse, keyset).await?
         {
-            purse.add(paid);
-            return Err(error);
+            return Err(purse.restore(error, paid));
         }
         Ok(())
     }
@@ -510,7 +508,7 @@ impl PspWallet {
         };
         Ok(location)
     }
-    //called by the wallet with AIR's answer for one PSP spend, once the SPI's answer is confirmed unblinds the change into the purse and drops the spend, or on refusal or rejected Init cancels the pending points and puts the paid notes back
+    //called by the wallet with AIR's answer for one PSP spend, once the SPI's answer is confirmed unblinds the change into the purse and drops the spend, or on refusal or rejected Init cancels the pending points and restores the paid notes, setting aside notes named as spent
     pub async fn spend_response<R: Resolver>(
         &mut self, resolver: &mut R, id: Id, response: Response,
         keyset: impl Fn(Year) -> Result<MintKeyset, Error>,
@@ -535,7 +533,7 @@ impl PspWallet {
         };
         Ok(Some(location))
     }
-    //called by the wallet with AIR's answer for one PSP replace, once the SPI's answer is confirmed unblinds the fresh notes into the purse and drops the replace, or on refusal or rejected Init cancels the pending points and puts the paid notes back
+    //called by the wallet with AIR's answer for one PSP replace, once the SPI's answer is confirmed unblinds the fresh notes into the purse and drops the replace, or on refusal or rejected Init cancels the pending points and restores the paid notes, setting aside notes named as spent
     pub async fn replace_response<R: Resolver>(
         &mut self, resolver: &mut R, id: Id, response: Response,
         keyset: impl Fn(Year) -> Result<MintKeyset, Error>,
@@ -615,7 +613,7 @@ impl EspWallet {
             .map(|(id, request)| (ContractKey::EspReplace(id), request));
         exchanges.chain(replaces).collect()
     }
-    //called by the wallet with AIR's answer for one exchange, once the SPI's answer is confirmed unblinds the signed notes into the purse and drops the exchange, or on refusal or rejected Init cancels the pending points and puts the paid notes back
+    //called by the wallet with AIR's answer for one exchange, once the SPI's answer is confirmed unblinds the signed notes into the purse and drops the exchange, or on refusal or rejected Init cancels the pending points and restores the paid notes, setting aside notes named as spent
     pub async fn response<R: Resolver>(
         &mut self, psp: &mut Purse<PspNote>, resolver: &mut R, id: Id, response: Response,
         keyset: impl Fn(Year, Month) -> Result<MintKeyset, Error>,
@@ -640,7 +638,7 @@ impl EspWallet {
         };
         Ok(Some(location))
     }
-    //called by the wallet with AIR's answer for one ESP replace, once the SPI's answer is confirmed unblinds the fresh notes into the purse and drops the replace, or on refusal or rejected Init cancels the pending points and puts the paid notes back
+    //called by the wallet with AIR's answer for one ESP replace, once the SPI's answer is confirmed unblinds the fresh notes into the purse and drops the replace, or on refusal or rejected Init cancels the pending points and restores the paid notes, setting aside notes named as spent
     pub async fn replace_response<R: Resolver>(
         &mut self, resolver: &mut R, id: Id, response: Response,
         keyset: impl Fn(Year, Month) -> Result<MintKeyset, Error>,
@@ -729,7 +727,7 @@ impl FspWallet {
             .map(|(id, request)| (ContractKey::FspSpend(id), request));
         exchanges.chain(replaces).chain(spends).collect()
     }
-    //called by the wallet with AIR's answer for one FSP exchange, once the ASO's answer is confirmed unblinds the signed notes into the purse and drops the exchange, or on refusal or rejected Init cancels the pending points and puts the paid notes back
+    //called by the wallet with AIR's answer for one FSP exchange, once the ASO's answer is confirmed unblinds the signed notes into the purse and drops the exchange, or on refusal or rejected Init cancels the pending points and restores the paid notes, setting aside notes named as spent
     pub async fn response<R: Resolver>(
         &mut self, esp: &mut Purse<EspNote>, resolver: &mut R, id: Id, response: Response,
         keyset: impl Fn(Year) -> Result<MintKeyset, Error>,
@@ -753,7 +751,7 @@ impl FspWallet {
         };
         Ok(location)
     }
-    //called by the wallet with AIR's answer for one FSP spend, once the ASO's answer is confirmed unblinds the change into the purse and drops the spend, or on refusal or rejected Init cancels the pending points and puts the paid notes back
+    //called by the wallet with AIR's answer for one FSP spend, once the ASO's answer is confirmed unblinds the change into the purse and drops the spend, or on refusal or rejected Init cancels the pending points and restores the paid notes, setting aside notes named as spent
     pub async fn spend_response<R: Resolver>(
         &mut self, resolver: &mut R, id: Id, response: Response,
         keyset: impl Fn(Year) -> Result<MintKeyset, Error>,
@@ -778,7 +776,7 @@ impl FspWallet {
         };
         Ok(Some(location))
     }
-    //called by the wallet with AIR's answer for one FSP replace, once the ASO's answer is confirmed unblinds the fresh notes into the purse and drops the replace, or on refusal or rejected Init cancels the pending points and puts the paid notes back
+    //called by the wallet with AIR's answer for one FSP replace, once the ASO's answer is confirmed unblinds the fresh notes into the purse and drops the replace, or on refusal or rejected Init cancels the pending points and restores the paid notes, setting aside notes named as spent
     pub async fn replace_response<R: Resolver>(
         &mut self, resolver: &mut R, id: Id, response: Response,
         keyset: impl Fn(Year) -> Result<MintKeyset, Error>,
