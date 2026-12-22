@@ -14,7 +14,7 @@ mod fsp;
 pub use fsp::Fsp;
 
 mod mint;
-pub use mint::Year;
+pub use mint::{Totals, Year, YearTotals};
 
 mod note;
 pub use note::{

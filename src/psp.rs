@@ -4,7 +4,7 @@ use secp256k1::schnorr::Signature;
 use secp256k1::{PublicKey, SECP256K1, SecretKey};
 
 use crate::bdhke::{Denomination, MintKeyset};
-use crate::mint::{Mint, SpendRequest, Year};
+use crate::mint::{Mint, SpendRequest, Year, YearTotals};
 use crate::note::{Error, Note, NoteRequest, NoteResponse, PspNote, ReplaceRequest};
 
 const MAX_AGE_SECS: u64 = 120;
@@ -133,6 +133,10 @@ impl Psp {
     pub fn keyset(&self, year: Year) -> Result<MintKeyset, Error> {
         self.mint.keyset(year, b"psp")
     }
+    //called by the SPI audit code, returns the PSP mint's current, previous, and retired issued and redeemed totals
+    pub fn totals(&self) -> YearTotals {
+        self.mint.totals()
+    }
     //called by the SPI on UTC year rollover to advance the PSP mint's active year and roll over its spent note lists
     pub fn rotate_keysets(&mut self, year: Year) {
         self.mint.rotate_keysets(year);
@@ -213,7 +217,7 @@ impl Psp {
             (Err(_), false) => entry.last_chance = true,
             (Err(_), true) => entry.status = ClaimStatus::Kept(now),
         }
-        signed
+        signed.inspect(|_| self.mint.record_issued(requests))
     }
     //called by the SPI's psp mint, on some schedule as housekeeping, marks any unclaimed pspclaims that have expired as expired
     pub fn expire(&mut self, now: u64) {

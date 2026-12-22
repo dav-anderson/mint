@@ -145,6 +145,7 @@ impl Spi {
                 ExchangeContract::respond(&mut self.exchanges, id, resolver, response, |request| {
                     self.esp.exchange(request, now).and_then(|responses| {
                         self.psp.burn(&request.burns, &request.digest())?;
+                        self.esp.record_issued(&request.requests);
                         Ok(responses)
                     })
                 })

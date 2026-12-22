@@ -29,6 +29,21 @@ impl Year {
     }
 }
 
+//holds issued and redeemed totals in units for one year or for all retired years combined
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Totals {
+    pub issued: u128,
+    pub redeemed: u128,
+}
+
+//holds current, previous, and retired Totals for a mint, returned by the totals getters for audit views
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct YearTotals {
+    pub current: Totals,
+    pub previous: Totals,
+    pub retired: Totals,
+}
+
 //users wallet builds this in purse::spend, through pspwallet::spend or fspwallet::spend, and sends it in a spend contract, the mint handles it in mint::process_spend and posts the change
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(bound(serialize = "N: serde::Serialize, N::RequestTerms: serde::Serialize"))]
@@ -60,7 +75,7 @@ impl Spent {
     }
 }
 
-//shared structure for all 3 mint types, holds the issuer key, master secret, current year, and spent note lists for the current and previous years
+//shared structure for all 3 mint types, holds the issuer key, master secret, current year, spent note lists for the current and previous years, and issued and redeemed totals
 #[derive(Debug)]
 pub struct Mint {
     pub issuer: PublicKey,
@@ -68,6 +83,7 @@ pub struct Mint {
     current_year: Year,
     current_year_spent: Spent,
     previous_year_spent: Spent,
+    totals: YearTotals,
 }
 
 impl Mint {
@@ -78,22 +94,35 @@ impl Mint {
             current_year: year,
             current_year_spent: Spent::default(),
             previous_year_spent: Spent::default(),
+            totals: YearTotals::default(),
         }
     }
     //called by Psp::keyset, Esp::keyset, and Fsp::keyset to derive the public keyset for an active year and label
     pub fn keyset(&self, year: Year, label: &[u8]) -> Result<MintKeyset, Error> {
         Ok(self.derive_keys(year, label)?.keyset())
     }
-    //called by all three mints on UTC year rollover, shifts current spent notes to previous on +1 year, clears both on >1 year, and ignores older or equal years
+    //called by Psp::totals, Esp::totals, and Fsp::totals, returns the mint's current, previous, and retired totals
+    pub fn totals(&self) -> YearTotals {
+        self.totals
+    }
+    //called by all three mints on UTC year rollover, shifts current spent notes and totals to previous on +1 year, clears spent notes and retires totals on >1 year, keeps retired totals accumulated, and ignores older or equal years
     pub fn rotate_keysets(&mut self, year: Year) {
         if year.0 <= self.current_year.0 {
             return;
         }
         if year.0 - self.current_year.0 == 1 {
             self.previous_year_spent = std::mem::take(&mut self.current_year_spent);
+            let previous = std::mem::take(&mut self.totals.previous);
+            self.totals.retired.issued += previous.issued;
+            self.totals.retired.redeemed += previous.redeemed;
+            self.totals.previous = std::mem::take(&mut self.totals.current);
         } else {
             self.previous_year_spent = Spent::default();
             self.current_year_spent = Spent::default();
+            let current = std::mem::take(&mut self.totals.current);
+            let previous = std::mem::take(&mut self.totals.previous);
+            self.totals.retired.issued += current.issued + previous.issued;
+            self.totals.retired.redeemed += current.redeemed + previous.redeemed;
         }
         self.current_year = year;
     }
@@ -112,6 +141,13 @@ impl Mint {
         let keys = self.derive_keys(self.current_year, label)?;
         Ok(NoteRequest::complete_all(requests, &keys, self.current_year, terms))
     }
+    //called by Mint::process_spend, Mint::replace, Psp::sign_claim, Esp::record_issued, and Fsp::complete after their operation succeeds, adds the signed request amounts to the current year issued total
+    pub fn record_issued<'a, N: Note + 'a>(
+        &mut self, requests: impl IntoIterator<Item = &'a NoteRequest<N>>,
+    ) {
+        self.totals.current.issued +=
+            requests.into_iter().map(|request| u128::from(request.amount.units())).sum::<u128>();
+    }
     //called by Mint::process_spend and Psp::burn, verifies each note's signature for its year, checks the spent lists, and marks the batch spent all or nothing
     pub fn consume_notes(
         &mut self, notes: &[(Year, Denomination, PublicKey, PublicKey)], label: &[u8],
@@ -124,7 +160,8 @@ impl Mint {
         }
         let spent: Vec<_> = notes.iter().map(|&(year, _, _, key)| (year, key)).collect();
         self.check_spent(&spent)?;
-        self.mark_spent(spent);
+        let marked = notes.iter().map(|&(year, amount, _, key)| (year, key, amount)).collect();
+        self.mark_spent(marked);
         Ok(())
     }
     //handles an incoming spendrequest, checks a user's payment and signs their change
@@ -146,6 +183,7 @@ impl Mint {
             .map(|note| (note.year(), note.amount(), note.signature(), note.public_key()))
             .collect();
         self.consume_notes(&inputs, label)?;
+        self.record_issued(&request.change);
         Ok(change)
     }
     //swaps a batch of old notes for new notes all or nothing, every note is checked and signed before any is marked spent
@@ -173,7 +211,14 @@ impl Mint {
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
-        self.mark_spent(notes);
+        let spent = replaces
+            .iter()
+            .map(|replace| {
+                (replace.year, replace.spend_secret.public_key(SECP256K1), replace.request.amount)
+            })
+            .collect();
+        self.mark_spent(spent);
+        self.record_issued(replaces.iter().map(|replace| &replace.request));
         Ok(responses)
     }
     //called internally by Mint to derive the secret keyset for an active year and label, refusing unknown future years and retired older years
@@ -211,13 +256,15 @@ impl Mint {
         }
         Ok(())
     }
-    //called by Mint::consume_notes and Mint::replace after checks pass, appends each note's public key to the current or previous year spent list
-    fn mark_spent(&mut self, notes: Vec<(Year, PublicKey)>) {
-        for (year, key) in notes {
+    //called by Mint::consume_notes and Mint::replace after checks pass, appends each note's public key to the current or previous year spent list and adds each note's amount to that year's redeemed total
+    fn mark_spent(&mut self, notes: Vec<(Year, PublicKey, Denomination)>) {
+        for (year, key, amount) in notes {
             if year == self.current_year {
                 self.current_year_spent.record([key]);
+                self.totals.current.redeemed += u128::from(amount.units());
             } else {
                 self.previous_year_spent.record([key]);
+                self.totals.previous.redeemed += u128::from(amount.units());
             }
         }
     }

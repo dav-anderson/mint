@@ -4,7 +4,7 @@ use secp256k1::{PublicKey, SecretKey};
 use std::collections::HashMap;
 
 use crate::bdhke::MintKeyset;
-use crate::mint::{Mint, SpendRequest, Year};
+use crate::mint::{Mint, SpendRequest, Year, YearTotals};
 use crate::note::{
     Error, EspNote, FspNote, Month, Note, NoteRequest, NoteResponse, Purse, ReplaceRequest,
     WithdrawResponse,
@@ -50,6 +50,10 @@ impl Fsp {
     pub fn keyset(&self, year: Year) -> Result<MintKeyset, Error> {
         self.mint.keyset(year, b"fsp")
     }
+    //called by the ASO audit code, returns the FSP mint's current, previous, and retired issued and redeemed totals
+    pub fn totals(&self) -> YearTotals {
+        self.mint.totals()
+    }
     //called by the ASO on UTC year rollover to advance the FSP mint's active year and roll over its spent note lists
     pub fn rotate_keysets(&mut self, year: Year) {
         self.mint.rotate_keysets(year);
@@ -82,7 +86,8 @@ impl Fsp {
         let requests = self.pending.get(&id).ok_or(Error::UnknownClaim)?;
         let signed = self.mint.sign(requests, b"fsp", ())?;
         esp.complete_all(responses, keyset)?;
-        self.pending.remove(&id);
+        let requests = self.pending.remove(&id).ok_or(Error::UnknownClaim)?;
+        self.mint.record_issued(&requests);
         Ok(signed)
     }
     //called by the FSP mint through Aso::response, swaps a batch of FSP notes all or nothing

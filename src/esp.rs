@@ -2,7 +2,7 @@ use secp256k1::{PublicKey, SecretKey};
 use sha2::{Digest, Sha256};
 
 use crate::bdhke::MintKeyset;
-use crate::mint::{Mint, Year};
+use crate::mint::{Mint, Year, YearTotals};
 use crate::note::{Error, EspNote, Month, NoteRequest, NoteResponse, PspNote, ReplaceRequest};
 use crate::psp::PspBurn;
 
@@ -68,6 +68,10 @@ impl Esp {
     ) -> Result<MintKeyset, Error> {
         self.mint.keyset(year, &Self::label(service, month))
     }
+    //called by the SPI audit code, returns the ESP mint's current, previous, and retired issued and redeemed totals
+    pub fn totals(&self) -> YearTotals {
+        self.mint.totals()
+    }
     //called by the SPI on UTC year rollover to advance the ESP mint's active year and roll over its spent note lists
     pub fn rotate_keysets(&mut self, year: Year) {
         self.mint.rotate_keysets(year);
@@ -79,6 +83,10 @@ impl Esp {
         exchange.check()?;
         let month = Month::new(now);
         self.mint.sign(&exchange.requests, &Self::label(exchange.service, month), month)
+    }
+    //called by Spi::response after Esp::exchange and Psp::burn both succeed, adds the issued ESP amounts to the current year issued total
+    pub fn record_issued(&mut self, requests: &[NoteRequest<EspNote>]) {
+        self.mint.record_issued(requests);
     }
     //called by the ESP mint through Spi::response, swaps a batch of ESP notes all or nothing
     pub fn replace(
