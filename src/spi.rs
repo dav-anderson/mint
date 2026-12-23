@@ -1,12 +1,13 @@
 use air::{Contract, Id, Instance, Location, Request, Resolver, Response, Secret};
+use sha2::{Digest, Sha256};
 
 use std::collections::HashMap;
 
 use crate::claim_contract::{ClaimContract, ClaimState, ExchangeContract, Instances};
 use crate::esp::{Esp, EspExchangeRequest};
 use crate::mint::SpendRequest;
-use crate::note::{Error, EspNote, PspNote, ReplaceBatch};
-use crate::psp::{Psp, PspPurchaseRequest};
+use crate::note::{Error, EspNote, PspNote, ReplaceBatch, WithdrawRequest};
+use crate::psp::{Psp, PspBurn, PspPurchaseRequest};
 use crate::wallet::{ContractKey, Wallet};
 
 //Service points issuer, runs PSP & ESP mint
@@ -122,7 +123,7 @@ impl Spi {
             .map(|(id, request)| (ContractKey::PspSpend(id), request));
         claims.chain(exchanges).chain(psp_replaces).chain(esp_replaces).chain(spends).collect()
     }
-    //called by the SPI with AIR's answer for one contract, resends a rejected exchange post, signs a requested PSP claim, or signs a requested ESP exchange, burns the PSP and posts the answer or Refused on a mint error in the same step, or swaps a requested PSP or ESP replace batch and posts the answer or Refused on a mint error in the same step, or checks a requested PSP spend and posts the signed change or Refused on a mint error in the same step, and drops any contract once its terminal state is confirmed
+    //called by the SPI with AIR's answer for one contract, resends a rejected exchange post, signs a requested PSP claim, or signs a requested ESP exchange, burns the PSP and posts the answer or Refused on a mint error in the same step, or swaps a requested PSP or ESP replace batch and posts the answer or Refused on a mint error in the same step, or checks a requested PSP spend, reissues the paid amount to the SPI's wallet and posts the signed change or Refused on a mint error in the same step, and drops any contract once its terminal state is confirmed
     pub async fn response<R: Resolver>(
         &mut self, resolver: &mut R, key: ContractKey, response: Response, now: u64,
     ) -> Result<(), Error> {
@@ -179,7 +180,7 @@ impl Spi {
             }
             ContractKey::PspSpend(id) => {
                 ExchangeContract::respond(&mut self.spends, id, resolver, response, |request| {
-                    self.psp.process_spend(request)
+                    self.psp.process_spend(request, self.wallet.psp_purse())
                 })
                 .await
             }
@@ -187,5 +188,18 @@ impl Spi {
                 Err(Error::WrongRequest)
             }
         }
+    }
+    //called by the SPI to burn PSP from its own wallet by hand, takes the picked notes out of the purse and burns them one at a time, drops any that are expired or already spent, and returns how much PSP was burned
+    pub fn burn_revenue(&mut self, spend: &[WithdrawRequest<PspNote>]) -> Result<u128, Error> {
+        let notes = self.wallet.psp_purse().take(spend)?;
+        let digest: [u8; 32] = Sha256::digest(b"mint/psp-revenue-burn/v1").into();
+        let mut burned = 0u128;
+        for withdraw in notes {
+            let burn = PspBurn::new(&withdraw.note, &digest);
+            if self.psp.burn(&[burn], &digest).is_ok() {
+                burned += u128::from(burn.amount.units());
+            }
+        }
+        Ok(burned)
     }
 }

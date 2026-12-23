@@ -225,6 +225,10 @@ impl Wallet {
     pub fn fsp_notes(&self) -> &Purse<FspNote> {
         &self.fsp_wallet.fsp
     }
+    //called by Spi::response to reissue paid PSP into the SPI's own purse, and by Spi::burn_revenue to take out the notes it burns
+    pub fn psp_purse(&mut self) -> &mut Purse<PspNote> {
+        &mut self.psp_wallet.psp
+    }
     //called by the ASO to reach the wallet's ESP purse, which the FSP mint uses to hold and finish the ESP swapped in from users
     pub fn esp_purse(&mut self) -> &mut Purse<EspNote> {
         &mut self.esp_wallet.esp

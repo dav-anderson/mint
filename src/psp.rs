@@ -5,7 +5,7 @@ use secp256k1::{PublicKey, SECP256K1, SecretKey};
 
 use crate::bdhke::{Denomination, MintKeyset};
 use crate::mint::{Mint, SpendRequest, Year, YearTotals};
-use crate::note::{Error, Note, NoteRequest, NoteResponse, PspNote, ReplaceRequest};
+use crate::note::{Error, Note, NoteRequest, NoteResponse, PspNote, Purse, ReplaceRequest};
 
 const MAX_AGE_SECS: u64 = 120;
 const MAX_SPREAD_BPS: u64 = 200;
@@ -88,7 +88,7 @@ impl PspPurchaseRequest {
     }
 }
 
-//for spending a psp note (paying for services with SPI or exchanging PSP -> ESP)
+//one PSP note to be burned, built by the wallet for a PSP->ESP exchange or by Spi::burn_revenue for a burn by hand, the owner signs a digest with the note's key, Psp::burn checks it and marks the note spent
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct PspBurn {
     pub amount: Denomination,
@@ -202,7 +202,7 @@ impl Psp {
         self.rate = Some(BtcPrice { cents: prices.reconcile(now)?, timestamp: now });
         Ok(())
     }
-    //called by the psp mint after esp mint has signed an exchangerequest when swapping PSP->ESP
+    //called by Spi::response after the ESP mint has signed a PSP->ESP exchange, and by Spi::burn_revenue for each note burned by hand, checks each owner's signature over the digest, then marks the notes spent all or nothing
     pub fn burn(&mut self, burns: &[PspBurn], digest: &[u8; 32]) -> Result<(), Error> {
         for burn in burns {
             if burn.issuer != self.mint.issuer {
@@ -228,11 +228,16 @@ impl Psp {
     ) -> Result<Vec<NoteResponse<PspNote>>, Error> {
         self.mint.replace(replaces, |_| b"psp".to_vec())
     }
-    //handles an incoming spendrequest, checks a user's payment and signs their change
+    //called by Spi::response, checks a user's payment and signs their change, then reissues the paid amount as new notes in the SPI's own purse
     pub fn process_spend(
-        &mut self, request: &SpendRequest<PspNote>,
+        &mut self, request: &SpendRequest<PspNote>, purse: &mut Purse<PspNote>,
     ) -> Result<Vec<NoteResponse<PspNote>>, Error> {
-        self.mint.process_spend(request, b"psp", ())
+        let change = self.mint.process_spend(request, b"psp", ())?;
+        let requests = purse.request(&Denomination::split(request.amount), (), self.mint.issuer);
+        let signed = self.mint.sign(&requests, b"psp", ()).unwrap();
+        purse.complete_all(signed, |year, ()| self.keyset(year)).unwrap();
+        self.mint.record_issued(&requests);
+        Ok(change)
     }
     //called by the SPI on each scan of a bitcoin payment, locks its price and tier at the first confirmation, returns None while it waits, and once it reaches its tier returns the purchase key and denominations the SPI needs for the claim contract
     pub fn receive(
