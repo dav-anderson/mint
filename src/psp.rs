@@ -11,6 +11,10 @@ const MAX_AGE_SECS: u64 = 120;
 const MAX_SPREAD_BPS: u64 = 200;
 const CLAIM_WINDOW_SECS: u64 = 90 * 24 * 60 * 60;
 const MIN_PURCHASE_CENTS: u64 = 100;
+//confirmations a bitcoin payment needs: LOCK to lock its price, then BASE before it can be claimed, or more for larger payments by TIERS (usd cents, confirmations)
+const LOCK_CONFIRMATIONS: u32 = 1;
+const BASE_CONFIRMATIONS: u32 = 3;
+const TIERS: [(u64, u32); 3] = [(1_000_000, 4), (5_000_000, 5), (10_000_000, 6)];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BtcPrice {
@@ -109,13 +113,13 @@ impl PspBurn {
     }
 }
 
-//psp mint, claims are what is owed, processed tracks txids already credited, rate, and spent list
+//psp mint, claims are what is locked or owed, processed tracks txids already credited or kept, rate with the time it was set, and spent list
 #[derive(Debug)]
 pub struct Psp {
     secret: SecretKey,
     claims: Vec<Claim>,
     processed: Vec<[u8; 32]>,
-    rate: Option<u64>,
+    rate: Option<BtcPrice>,
     mint: Mint,
 }
 
@@ -141,9 +145,9 @@ impl Psp {
     pub fn rotate_keysets(&mut self, year: Year) {
         self.mint.rotate_keysets(year);
     }
-    //SPI uses to set the psp price rate based on btc price feed; returns SetRateError if the quotes are too far apart or too many have expired
+    //SPI uses to set the psp price rate based on btc price feed, stored with the time it was set; returns SetRateError if the quotes are too far apart or too many have expired
     pub fn set_rate(&mut self, prices: &BtcPrices, now: u64) -> Result<(), SetRateError> {
-        self.rate = Some(prices.reconcile(now)?);
+        self.rate = Some(BtcPrice { cents: prices.reconcile(now)?, timestamp: now });
         Ok(())
     }
     //called by the psp mint after esp mint has signed an exchangerequest when swapping PSP->ESP
@@ -178,23 +182,40 @@ impl Psp {
     ) -> Result<Vec<NoteResponse<PspNote>>, Error> {
         self.mint.process_spend(request, b"psp", ())
     }
-    //called by the SPI's psp mint after receiving a Bitcoin payment, creates a psppurchaseresponse
+    //called by the SPI on each scan of a bitcoin payment, locks its price and tier at the first confirmation, returns None while it waits, and once it reaches its tier returns the purchase key and denominations the SPI needs for the claim contract
     pub fn receive(
-        &mut self, payload: &PspPurchaseRequest, txid: [u8; 32], sats: u64, now: u64,
-    ) -> Result<([u8; 32], Name, Vec<Denomination>), Error> {
+        &mut self, payload: &PspPurchaseRequest, txid: [u8; 32], sats: u64, confirmations: u32,
+        now: u64,
+    ) -> Result<Option<(Name, Vec<Denomination>)>, Error> {
         if self.processed.contains(&txid) {
             return Err(Error::WrongTxid);
         }
-        let cents = self.cents(sats)?;
-        self.processed.push(txid);
-        let purchase_key = payload.open(&self.secret);
-        let owed = purchase_key.is_ok() && cents >= MIN_PURCHASE_CENTS;
-        self.claims.push(Claim::new(txid, cents, owed, now));
-        let purchase_key = purchase_key?;
-        if !owed {
-            return Err(Error::BelowMinimum);
+        if confirmations < LOCK_CONFIRMATIONS {
+            return Ok(None);
         }
-        Ok((txid, purchase_key, Denomination::split(cents / 10)))
+        let index = match self.claims.iter().position(|claim| claim.txid == txid) {
+            Some(index) => index,
+            None => {
+                let rate = self.rate(now)?;
+                let cents = Self::cents(sats, rate);
+                let (purchase_key, error) = match payload.open(&self.secret) {
+                    Ok(key) if cents >= MIN_PURCHASE_CENTS => (Some(key), None),
+                    Ok(_) => (None, Some(Error::BelowMinimum)),
+                    Err(error) => (None, Some(error)),
+                };
+                self.claims.push(Claim::new(txid, sats, rate, cents, purchase_key, now));
+                if let Some(error) = error {
+                    self.processed.push(txid);
+                    return Err(error);
+                }
+                self.claims.len() - 1
+            }
+        };
+        let result = self.claims[index].unlock(confirmations, now);
+        if result.is_some() {
+            self.processed.push(txid);
+        }
+        Ok(result)
     }
     //called by the psp mint, handling a pspclaimrequest built by the users wallet, this is where psp notes are issued
     pub fn sign_claim(
@@ -206,7 +227,7 @@ impl Psp {
         if entry.status != ClaimStatus::Unclaimed {
             return Err(Error::WrongTxid);
         }
-        if now > entry.open_until {
+        if entry.open_until.is_some_and(|open_until| now > open_until) {
             return Err(Error::ClaimExpired);
         }
         let signed = NoteRequest::check_total(requests, u128::from(entry.amount))
@@ -222,45 +243,84 @@ impl Psp {
     //called by the SPI's psp mint, on some schedule as housekeeping, marks any unclaimed pspclaims that have expired as expired
     pub fn expire(&mut self, now: u64) {
         for claim in &mut self.claims {
-            if claim.status == ClaimStatus::Unclaimed && claim.open_until < now {
+            if claim.status == ClaimStatus::Unclaimed
+                && claim.open_until.is_some_and(|open_until| open_until < now)
+            {
                 claim.status = ClaimStatus::Expired(now);
             }
         }
     }
+    //called by receive when it locks a new payment's price, returns NoRate if no rate is set or it was set too long ago
+    fn rate(&self, now: u64) -> Result<BtcPrice, Error> {
+        self.rate.filter(|rate| rate.timestamp.abs_diff(now) <= MAX_AGE_SECS).ok_or(Error::NoRate)
+    }
     //called by psp mint within receive, turns sats into a dollar value
-    fn cents(&self, sats: u64) -> Result<u64, Error> {
-        let rate = self.rate.ok_or(Error::NoRate)?;
-        let cents = u128::from(sats) * u128::from(rate) / 100_000_000;
-        Ok(u64::try_from(cents).unwrap_or(u64::MAX))
+    fn cents(sats: u64, rate: BtcPrice) -> u64 {
+        let cents = u128::from(sats) * u128::from(rate.cents) / 100_000_000;
+        u64::try_from(cents).unwrap_or(u64::MAX)
     }
 }
-//an entry on psp mint's claim list , receive creates a claim, .sign_claim and .expire() update it, and find looks it up
+//an entry on psp mint's claim list, receive creates it with its sats, locked price and tier and unlocks it once it reaches that tier, .sign_claim and .expire() update it
 #[derive(Debug)]
 pub struct Claim {
     txid: [u8; 32],
+    sats: u64,
+    rate: BtcPrice,
     amount: u64,
+    tier_confirmations: u32,
     status: ClaimStatus,
     last_chance: bool,
-    open_until: u64,
+    open_until: Option<u64>,
     kept_cents: u64,
 }
 
 impl Claim {
-    fn new(txid: [u8; 32], cents: u64, owed: bool, now: u64) -> Self {
+    //called by Psp::receive for a new payment, starts Locked with its purchase key, or Kept if receive passes no key because the payload was bad or the payment was below the minimum
+    fn new(
+        txid: [u8; 32], sats: u64, rate: BtcPrice, cents: u64, purchase_key: Option<Name>, now: u64,
+    ) -> Self {
+        let status = match purchase_key {
+            Some(purchase_key) => ClaimStatus::Locked(purchase_key),
+            None => ClaimStatus::Kept(now),
+        };
         Self {
             txid,
+            sats,
+            rate,
             amount: cents / 10,
-            status: if owed { ClaimStatus::Unclaimed } else { ClaimStatus::Kept(now) },
+            tier_confirmations: Self::tier(cents),
+            status,
             last_chance: false,
-            open_until: now.saturating_add(CLAIM_WINDOW_SECS),
+            open_until: None,
             kept_cents: cents % 10,
         }
     }
+    //called by Claim::new, returns the confirmations a payment of this value needs before it can be claimed
+    fn tier(cents: u64) -> u32 {
+        TIERS
+            .iter()
+            .rev()
+            .find(|&&(threshold, _)| threshold <= cents)
+            .map_or(BASE_CONFIRMATIONS, |&(_, confirmations)| confirmations)
+    }
+    //called by Psp::receive on each scan, returns None until a Locked claim reaches its tier, then marks it Unclaimed, starts its claim window, and returns the purchase key and denominations
+    fn unlock(&mut self, confirmations: u32, now: u64) -> Option<(Name, Vec<Denomination>)> {
+        let ClaimStatus::Locked(purchase_key) = self.status else {
+            return None;
+        };
+        if confirmations < self.tier_confirmations {
+            return None;
+        }
+        self.status = ClaimStatus::Unclaimed;
+        self.open_until = Some(now.saturating_add(CLAIM_WINDOW_SECS));
+        Some((purchase_key, Denomination::split(self.amount)))
+    }
 }
 
-//mint's tracking status for each PSP purchase
+//mint's tracking status for each PSP purchase, Locked holds the purchase key until the payment reaches its tier
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimStatus {
+    Locked(Name),
     Unclaimed,
     Claimed(u64),
     Expired(u64),

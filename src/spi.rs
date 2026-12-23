@@ -37,10 +37,16 @@ impl Spi {
             spends: HashMap::new(),
         }
     }
+    //called by the SPI's scan for each bitcoin payment, creates the claim contract only once the payment reaches its tier
     pub fn receive(
-        &mut self, payload: &PspPurchaseRequest, txid: [u8; 32], sats: u64, now: u64,
+        &mut self, payload: &PspPurchaseRequest, txid: [u8; 32], sats: u64, confirmations: u32,
+        now: u64,
     ) -> Result<(), Error> {
-        let (txid, claim_name, _denominations) = self.psp.receive(payload, txid, sats, now)?;
+        let Some((claim_name, _denominations)) =
+            self.psp.receive(payload, txid, sats, confirmations, now)?
+        else {
+            return Ok(());
+        };
         let location = ClaimContract::location(txid, claim_name);
         let claim =
             Instance::receive(self.secret.clone(), location).map_err(|_| Error::InvalidClaim)?;
