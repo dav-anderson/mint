@@ -23,7 +23,7 @@ pub use note::{
 };
 
 mod psp;
-pub use psp::{BtcPrice, BtcPrices, Psp, PspPurchaseRequest, SetRateError};
+pub use psp::{BtcPrice, BtcPrices, Psp, PspAudit, PspPurchaseRequest, SetRateError, Tally};
 
 mod spi;
 pub use spi::Spi;

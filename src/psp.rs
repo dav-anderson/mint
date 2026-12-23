@@ -113,6 +113,54 @@ impl PspBurn {
     }
 }
 
+//adds up the payments in one ClaimStatus for PspAudit: how many there are, their sats, their value in whole PSP at the locked price, and the leftover cents too small to make a PSP
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    pub payments: u64,
+    pub sats: u128,
+    pub psp: u128,
+    pub kept_cents: u128,
+}
+
+impl Tally {
+    //called by PspAudit::new, adds one claim to its status's tally
+    fn add(&mut self, claim: &Claim) {
+        self.payments += 1;
+        self.sats += u128::from(claim.sats);
+        self.psp += u128::from(claim.amount);
+        self.kept_cents += u128::from(claim.kept_cents);
+    }
+}
+
+//snapshot of the PSP mint for the SPI's audit view, built by Psp::audit, holds the mint's note totals and a Tally of payments for each ClaimStatus
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PspAudit {
+    pub totals: YearTotals,
+    pub locked: Tally,
+    pub conflicted: Tally,
+    pub unclaimed: Tally,
+    pub claimed: Tally,
+    pub expired: Tally,
+    pub kept: Tally,
+}
+
+impl PspAudit {
+    pub(crate) fn new(claims: &[Claim], totals: YearTotals) -> Self {
+        let mut audit = Self { totals, ..Self::default() };
+        for claim in claims {
+            match claim.status {
+                ClaimStatus::Locked(_) => audit.locked.add(claim),
+                ClaimStatus::Conflicted(_) => audit.conflicted.add(claim),
+                ClaimStatus::Unclaimed => audit.unclaimed.add(claim),
+                ClaimStatus::Claimed(_) => audit.claimed.add(claim),
+                ClaimStatus::Expired(_) => audit.expired.add(claim),
+                ClaimStatus::Kept(_) => audit.kept.add(claim),
+            }
+        }
+        audit
+    }
+}
+
 //psp mint, claims are what is locked or owed, processed tracks txids already credited or kept, rate with the time it was set, and spent list
 #[derive(Debug)]
 pub struct Psp {
@@ -140,6 +188,10 @@ impl Psp {
     //called by the SPI audit code, returns the PSP mint's current, previous, and retired issued and redeemed totals
     pub fn totals(&self) -> YearTotals {
         self.mint.totals()
+    }
+    //for the SPI's audit view, returns the PSP mint's note totals and its payments tallied by status
+    pub fn audit(&self) -> PspAudit {
+        PspAudit::new(&self.claims, self.totals())
     }
     //called by the SPI on UTC year rollover to advance the PSP mint's active year and roll over its spent note lists
     pub fn rotate_keysets(&mut self, year: Year) {
@@ -216,6 +268,15 @@ impl Psp {
             self.processed.push(txid);
         }
         Ok(result)
+    }
+    //for the SPI to call when its bitcoin scan finds a locked payment was double spent, marks a Locked claim Conflicted and does nothing for any other status or an unknown txid
+    pub fn conflict(&mut self, txid: [u8; 32]) {
+        let Some(claim) = self.claims.iter_mut().find(|claim| claim.txid == txid) else {
+            return;
+        };
+        if let ClaimStatus::Locked(name) = claim.status {
+            claim.status = ClaimStatus::Conflicted(name);
+        }
     }
     //called by the psp mint, handling a pspclaimrequest built by the users wallet, this is where psp notes are issued
     pub fn sign_claim(
@@ -303,12 +364,14 @@ impl Claim {
             .find(|&&(threshold, _)| threshold <= cents)
             .map_or(BASE_CONFIRMATIONS, |&(_, confirmations)| confirmations)
     }
-    //called by Psp::receive on each scan, returns None until a Locked claim reaches its tier, then marks it Unclaimed, starts its claim window, and returns the purchase key and denominations
+    //called by Psp::receive on each scan, returns None until a Locked or Conflicted claim reaches its tier, then marks it Unclaimed, starts its claim window, and returns the purchase key and denominations, a Conflicted claim seen again below its tier goes back to Locked at its original price
     fn unlock(&mut self, confirmations: u32, now: u64) -> Option<(Name, Vec<Denomination>)> {
-        let ClaimStatus::Locked(purchase_key) = self.status else {
-            return None;
+        let purchase_key = match self.status {
+            ClaimStatus::Locked(name) | ClaimStatus::Conflicted(name) => name,
+            _ => return None,
         };
         if confirmations < self.tier_confirmations {
+            self.status = ClaimStatus::Locked(purchase_key);
             return None;
         }
         self.status = ClaimStatus::Unclaimed;
@@ -317,10 +380,11 @@ impl Claim {
     }
 }
 
-//mint's tracking status for each PSP purchase, Locked holds the purchase key until the payment reaches its tier
+//mint's tracking status for each PSP purchase, Locked holds the purchase key until the payment reaches its tier, Conflicted keeps it in case a double spent payment comes back
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimStatus {
     Locked(Name),
+    Conflicted(Name),
     Unclaimed,
     Claimed(u64),
     Expired(u64),

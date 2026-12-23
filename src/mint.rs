@@ -29,11 +29,21 @@ impl Year {
     }
 }
 
-//holds issued and redeemed totals in units for one year or for all retired years combined
+//holds issued, redeemed, and paid totals in units for one year or for all retired years combined, paid is what users paid in spends without their change, counted in the year of the spend
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Totals {
     pub issued: u128,
     pub redeemed: u128,
+    pub paid: u128,
+}
+
+impl Totals {
+    //called by Mint::rotate_keysets, adds a finished year's totals to the retired totals
+    fn add(&mut self, other: Totals) {
+        self.issued += other.issued;
+        self.redeemed += other.redeemed;
+        self.paid += other.paid;
+    }
 }
 
 //holds current, previous, and retired Totals for a mint, returned by the totals getters for audit views
@@ -42,6 +52,17 @@ pub struct YearTotals {
     pub current: Totals,
     pub previous: Totals,
     pub retired: Totals,
+}
+
+impl YearTotals {
+    //for audit views, returns issued minus redeemed over the current and previous years, the units users still hold and can spend or roll over
+    pub fn outstanding(&self) -> u128 {
+        self.current.issued + self.previous.issued - self.current.redeemed - self.previous.redeemed
+    }
+    //for audit views, returns issued minus redeemed over all retired years, the units that expired without being spent or rolled over
+    pub fn expired(&self) -> u128 {
+        self.retired.issued - self.retired.redeemed
+    }
 }
 
 //users wallet builds this in purse::spend, through pspwallet::spend or fspwallet::spend, and sends it in a spend contract, the mint handles it in mint::process_spend and posts the change
@@ -113,16 +134,15 @@ impl Mint {
         if year.0 - self.current_year.0 == 1 {
             self.previous_year_spent = std::mem::take(&mut self.current_year_spent);
             let previous = std::mem::take(&mut self.totals.previous);
-            self.totals.retired.issued += previous.issued;
-            self.totals.retired.redeemed += previous.redeemed;
+            self.totals.retired.add(previous);
             self.totals.previous = std::mem::take(&mut self.totals.current);
         } else {
             self.previous_year_spent = Spent::default();
             self.current_year_spent = Spent::default();
             let current = std::mem::take(&mut self.totals.current);
             let previous = std::mem::take(&mut self.totals.previous);
-            self.totals.retired.issued += current.issued + previous.issued;
-            self.totals.retired.redeemed += current.redeemed + previous.redeemed;
+            self.totals.retired.add(current);
+            self.totals.retired.add(previous);
         }
         self.current_year = year;
     }
@@ -184,6 +204,7 @@ impl Mint {
             .collect();
         self.consume_notes(&inputs, label)?;
         self.record_issued(&request.change);
+        self.totals.current.paid += u128::from(request.amount);
         Ok(change)
     }
     //swaps a batch of old notes for new notes all or nothing, every note is checked and signed before any is marked spent
