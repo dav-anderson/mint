@@ -14,12 +14,12 @@ mod fsp;
 pub use fsp::Fsp;
 
 mod mint;
-pub use mint::{Totals, Year, YearTotals};
+pub use mint::{Totals, YearTotals};
 
 mod note;
 pub use note::{
-    Error, EspNote, FspNote, Month, Note, NoteRequest, NoteResponse, PspNote, Purse,
-    WithdrawRequest, WithdrawResponse,
+    Error, EspNote, FspNote, Month, Note, NoteRequest, NoteResponse, PspNote, Purse, Service,
+    WithdrawRequest, WithdrawResponse, Year,
 };
 
 mod psp;

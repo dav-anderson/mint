@@ -33,7 +33,7 @@ impl Denomination {
     pub fn units(self) -> u64 {
         1 << self as u8
     }
-    //called by the wallet when building a claimrequest, returns the fewest number of notes to satisfy a claim total
+    //called by Claim::unlock and Psp::process_spend, returns the fewest number of notes to satisfy a total
     pub fn split(units: u64) -> Vec<Self> {
         (0..64).rev().filter(|bit| units >> bit & 1 == 1).map(|bit| DENOMINATIONS[bit]).collect()
     }
@@ -90,7 +90,7 @@ impl Proof {
         r1.and_then(|r1| r2.map(|r2| Proof::challenge(&r1, &r2, pubkey, signature)))
             .is_ok_and(|challenge| challenge == self.e.secret_bytes())
     }
-    //called by the mint with proof::new and proof::verify before it signs a note and by the wallet before it unblinds a note
+    //called by the mint in proof::new after it signs a note and by the wallet in proof::verify before it unblinds a note
     //provides the proof that the mint signed with its published key
     fn challenge(
         r1: &PublicKey, r2: &PublicKey, key: &PublicKey, signature: &PublicKey,
@@ -156,11 +156,7 @@ pub struct SecretKeyset {
 }
 
 impl SecretKeyset {
-    #[allow(clippy::new_without_default)]
-    pub fn new() -> Self {
-        Self { secrets: std::array::from_fn(|_| SecretKey::new(&mut thread_rng())) }
-    }
-    //used by the ESP mint to derive signing keys for a particular service and issue month
+    //used by Mint::derive_keys to derive signing keys for a year and label
     pub fn derive(master: &SecretKey, label: &[u8]) -> Self {
         Self {
             secrets: std::array::from_fn(|index| {

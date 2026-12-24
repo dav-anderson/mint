@@ -5,8 +5,7 @@ use std::collections::HashMap;
 
 use crate::claim_contract::{ClaimContract, ClaimState, ExchangeContract, Instances};
 use crate::esp::{Esp, EspExchangeRequest};
-use crate::mint::SpendRequest;
-use crate::note::{Error, EspNote, PspNote, ReplaceBatch, WithdrawRequest};
+use crate::note::{Error, EspNote, PspNote, ReplaceBatch, SpendRequest, WithdrawRequest};
 use crate::psp::{Psp, PspBurn, PspPurchaseRequest};
 use crate::wallet::{ContractKey, Wallet};
 
@@ -59,68 +58,32 @@ impl Spi {
     //called by the SPI when it is handed an ESP exchange, PSP or ESP replace or PSP spend contract location, refuses any other contract and joins it
     pub fn receive_exchange(&mut self, location: Location) -> Result<(), Error> {
         if location.contract == ExchangeContract::<EspExchangeRequest>::id() {
-            let exchange = Instance::receive(self.secret.clone(), location)
-                .map_err(|_| Error::WrongRequest)?;
-            self.exchanges.insert(exchange.id(), exchange);
+            ExchangeContract::receive(&mut self.exchanges, &self.secret, location)?;
         } else if location.contract == ExchangeContract::<ReplaceBatch<PspNote>>::id() {
-            let replace = Instance::receive(self.secret.clone(), location)
-                .map_err(|_| Error::WrongRequest)?;
-            self.psp_replaces.insert(replace.id(), replace);
+            ExchangeContract::receive(&mut self.psp_replaces, &self.secret, location)?;
         } else if location.contract == ExchangeContract::<ReplaceBatch<EspNote>>::id() {
-            let replace = Instance::receive(self.secret.clone(), location)
-                .map_err(|_| Error::WrongRequest)?;
-            self.esp_replaces.insert(replace.id(), replace);
+            ExchangeContract::receive(&mut self.esp_replaces, &self.secret, location)?;
         } else if location.contract == ExchangeContract::<SpendRequest<PspNote>>::id() {
-            let spend = Instance::receive(self.secret.clone(), location)
-                .map_err(|_| Error::WrongRequest)?;
-            self.spends.insert(spend.id(), spend);
+            ExchangeContract::receive(&mut self.spends, &self.secret, location)?;
         } else {
             return Err(Error::WrongRequest);
         }
         Ok(())
     }
     pub fn start(&mut self) -> HashMap<ContractKey, Request> {
-        let claims =
-            self.claims.start().into_iter().map(|(id, start)| (ContractKey::Psp(id), start));
-        let exchanges =
-            self.exchanges.start().into_iter().map(|(id, start)| (ContractKey::Esp(id), start));
-        let psp_replaces = self
-            .psp_replaces
-            .start()
-            .into_iter()
-            .map(|(id, start)| (ContractKey::PspReplace(id), start));
-        let esp_replaces = self
-            .esp_replaces
-            .start()
-            .into_iter()
-            .map(|(id, start)| (ContractKey::EspReplace(id), start));
-        let spends =
-            self.spends.start().into_iter().map(|(id, start)| (ContractKey::PspSpend(id), start));
+        let claims = self.claims.start(ContractKey::Psp);
+        let exchanges = self.exchanges.start(ContractKey::Esp);
+        let psp_replaces = self.psp_replaces.start(ContractKey::PspReplace);
+        let esp_replaces = self.esp_replaces.start(ContractKey::EspReplace);
+        let spends = self.spends.start(ContractKey::PspSpend);
         claims.chain(exchanges).chain(psp_replaces).chain(esp_replaces).chain(spends).collect()
     }
     pub fn request(&mut self) -> HashMap<ContractKey, Request> {
-        let claims =
-            self.claims.request().into_iter().map(|(id, request)| (ContractKey::Psp(id), request));
-        let exchanges = self
-            .exchanges
-            .request()
-            .into_iter()
-            .map(|(id, request)| (ContractKey::Esp(id), request));
-        let psp_replaces = self
-            .psp_replaces
-            .request()
-            .into_iter()
-            .map(|(id, request)| (ContractKey::PspReplace(id), request));
-        let esp_replaces = self
-            .esp_replaces
-            .request()
-            .into_iter()
-            .map(|(id, request)| (ContractKey::EspReplace(id), request));
-        let spends = self
-            .spends
-            .request()
-            .into_iter()
-            .map(|(id, request)| (ContractKey::PspSpend(id), request));
+        let claims = self.claims.request(ContractKey::Psp);
+        let exchanges = self.exchanges.request(ContractKey::Esp);
+        let psp_replaces = self.psp_replaces.request(ContractKey::PspReplace);
+        let esp_replaces = self.esp_replaces.request(ContractKey::EspReplace);
+        let spends = self.spends.request(ContractKey::PspSpend);
         claims.chain(exchanges).chain(psp_replaces).chain(esp_replaces).chain(spends).collect()
     }
     //called by the SPI with AIR's answer for one contract, resends a rejected exchange post, signs a requested PSP claim, or signs a requested ESP exchange, burns the PSP and posts the answer or Refused on a mint error in the same step, or swaps a requested PSP or ESP replace batch and posts the answer or Refused on a mint error in the same step, or checks a requested PSP spend, reissues the paid amount to the SPI's wallet and posts the signed change or Refused on a mint error in the same step, and drops any contract once its terminal state is confirmed
@@ -149,19 +112,27 @@ impl Spi {
                 Ok(())
             }
             ContractKey::Esp(id) => {
-                ExchangeContract::respond(&mut self.exchanges, id, resolver, response, |request| {
-                    self.esp.exchange(request, now).and_then(|responses| {
-                        self.psp.burn(&request.burns, &request.digest())?;
-                        self.esp.record_issued(&request.requests);
-                        Ok(responses)
-                    })
-                })
+                ExchangeContract::respond(
+                    &mut self.exchanges,
+                    id,
+                    self.secret.name(),
+                    resolver,
+                    response,
+                    |request| {
+                        self.esp.exchange(request, now).and_then(|responses| {
+                            self.psp.burn(&request.burns, &request.digest())?;
+                            self.esp.record_issued(&request.requests);
+                            Ok(responses)
+                        })
+                    },
+                )
                 .await
             }
             ContractKey::PspReplace(id) => {
                 ExchangeContract::respond(
                     &mut self.psp_replaces,
                     id,
+                    self.secret.name(),
                     resolver,
                     response,
                     |request| self.psp.replace(&request.replaces),
@@ -172,6 +143,7 @@ impl Spi {
                 ExchangeContract::respond(
                     &mut self.esp_replaces,
                     id,
+                    self.secret.name(),
                     resolver,
                     response,
                     |request| self.esp.replace(&request.replaces),
@@ -179,9 +151,14 @@ impl Spi {
                 .await
             }
             ContractKey::PspSpend(id) => {
-                ExchangeContract::respond(&mut self.spends, id, resolver, response, |request| {
-                    self.psp.process_spend(request, self.wallet.psp_purse())
-                })
+                ExchangeContract::respond(
+                    &mut self.spends,
+                    id,
+                    self.secret.name(),
+                    resolver,
+                    response,
+                    |request| self.psp.process_spend(request, self.wallet.psp_purse()),
+                )
                 .await
             }
             ContractKey::Fsp(_) | ContractKey::FspReplace(_) | ContractKey::FspSpend(_) => {
@@ -189,7 +166,7 @@ impl Spi {
             }
         }
     }
-    //called by the SPI to burn PSP from its own wallet by hand, takes the picked notes out of the purse and burns them one at a time, drops any that are expired or already spent, and returns how much PSP was burned
+    //called by the SPI to burn PSP from its own wallet by hand, takes the picked notes out of the purse and burns them one at a time, drops any note even if the burn is refused, and returns how much PSP was burned
     pub fn burn_revenue(&mut self, spend: &[WithdrawRequest<PspNote>]) -> Result<u128, Error> {
         let notes = self.wallet.psp_purse().take(spend)?;
         let digest: [u8; 32] = Sha256::digest(b"mint/psp-revenue-burn/v1").into();

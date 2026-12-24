@@ -2,8 +2,10 @@ use secp256k1::{PublicKey, SecretKey};
 use sha2::{Digest, Sha256};
 
 use crate::bdhke::MintKeyset;
-use crate::mint::{Mint, Year, YearTotals};
-use crate::note::{Error, EspNote, Month, NoteRequest, NoteResponse, PspNote, ReplaceRequest};
+use crate::mint::{Mint, YearTotals};
+use crate::note::{
+    Error, EspNote, Month, NoteRequest, NoteResponse, PspNote, ReplaceRequest, Service, Year,
+};
 use crate::psp::PspBurn;
 
 //1 PSP:10^11 ESP/FSP
@@ -14,14 +16,14 @@ const ESP_PER_PSP: u128 = 100_000_000_000;
 //signs with that service's keyset for the current month, then burns the PSP and posts the ESP to the exchange contract
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct EspExchangeRequest {
-    pub service: PublicKey,
+    pub service: Service,
     pub burns: Vec<PspBurn>,
     pub requests: Vec<NoteRequest<EspNote>>,
 }
 
 impl EspExchangeRequest {
     pub(crate) fn new(
-        service: PublicKey, burned: &[PspNote], requests: Vec<NoteRequest<EspNote>>,
+        service: Service, burned: &[PspNote], requests: Vec<NoteRequest<EspNote>>,
     ) -> Self {
         let mut exchange = Self { service, burns: Vec::new(), requests };
         let digest = exchange.digest();
@@ -35,7 +37,7 @@ impl EspExchangeRequest {
         NoteRequest::digest_all(
             Sha256::new()
                 .chain_update(b"mint/esp-exchange/v1")
-                .chain_update(self.service.serialize()),
+                .chain_update(self.service.0.serialize()),
             &self.requests,
         )
         .finalize()
@@ -63,9 +65,7 @@ impl Esp {
         Self { mint: Mint::new(issuer, master, year) }
     }
     //called by the ESP mint to serve or publish public keys for a particular issue month and service ID
-    pub fn keyset(
-        &self, year: Year, service: PublicKey, month: Month,
-    ) -> Result<MintKeyset, Error> {
+    pub fn keyset(&self, year: Year, service: Service, month: Month) -> Result<MintKeyset, Error> {
         self.mint.keyset(year, &Self::label(service, month))
     }
     //called by the SPI audit code, returns the ESP mint's current, previous, and retired issued and redeemed totals
@@ -95,7 +95,7 @@ impl Esp {
         self.mint.replace(replaces, |replace| Self::label(replace.request.terms, replace.issued))
     }
     //called by Esp::keyset, exchange, and replace to build the key derivation label for a service and issue month
-    fn label(service: PublicKey, month: Month) -> Vec<u8> {
-        [&b"esp"[..], &service.serialize(), &month.0.to_be_bytes()].concat()
+    fn label(service: Service, month: Month) -> Vec<u8> {
+        [&b"esp"[..], &service.0.serialize(), &month.0.to_be_bytes()].concat()
     }
 }

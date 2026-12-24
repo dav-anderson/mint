@@ -4,10 +4,10 @@ use secp256k1::{PublicKey, SecretKey};
 use std::collections::HashMap;
 
 use crate::bdhke::MintKeyset;
-use crate::mint::{Mint, SpendRequest, Year, YearTotals};
+use crate::mint::{Mint, YearTotals};
 use crate::note::{
     Error, EspNote, FspNote, Month, Note, NoteRequest, NoteResponse, Purse, ReplaceRequest,
-    WithdrawResponse,
+    Service, SpendRequest, WithdrawResponse, Year,
 };
 
 //FSP mint record of an ESP->FSP exchange, the user's FSP requests it will sign after the ESP mint answers
@@ -24,7 +24,7 @@ pub struct FspExchangeRequest {
 
 impl FspExchangeRequest {
     //called by the wallet before creating the exchange contract and by Fsp::exchange, checks the ESP total matches the FSP total and every ESP note names the service
-    pub fn check(&self, service: PublicKey) -> Result<(), Error> {
+    pub fn check(&self, service: Service) -> Result<(), Error> {
         let esp_units: u128 =
             self.notes.iter().map(|spend| u128::from(spend.note.base().amount().units())).sum();
         NoteRequest::check_total(&self.requests, esp_units)?;
@@ -43,8 +43,8 @@ pub struct Fsp {
 }
 
 impl Fsp {
-    pub fn new(service: PublicKey, master: SecretKey, year: Year) -> Self {
-        Self { mint: Mint::new(service, master, year), pending: HashMap::new() }
+    pub fn new(service: Service, master: SecretKey, year: Year) -> Self {
+        Self { mint: Mint::new(service.0, master, year), pending: HashMap::new() }
     }
     //called by the ASO to serve or publish the FSP mint's public keyset for an active year
     pub fn keyset(&self, year: Year) -> Result<MintKeyset, Error> {
@@ -62,7 +62,7 @@ impl Fsp {
     pub fn exchange(
         &mut self, id: Id, esp: &mut Purse<EspNote>, request: FspExchangeRequest,
     ) -> Result<Vec<ReplaceRequest<EspNote>>, Error> {
-        request.check(self.mint.issuer)?;
+        request.check(Service(self.mint.issuer))?;
         self.mint.check(&request.requests)?;
         let replaces: Vec<_> =
             request.notes.into_iter().map(|spend| esp.accept_spend(spend)).collect();
@@ -80,12 +80,13 @@ impl Fsp {
     }
     //called by the FSP mint inside the ASO, after the SPI answers the replace contract, signs the user's FSP for that contract id
     pub fn complete(
-        &mut self, id: Id, esp: &mut Purse<EspNote>, responses: Vec<NoteResponse<EspNote>>,
+        &mut self, id: Id, esp: &mut Purse<EspNote>, points: &[PublicKey],
+        responses: Vec<NoteResponse<EspNote>>,
         keyset: impl Fn(Year, Month) -> Result<MintKeyset, Error>,
     ) -> Result<Vec<NoteResponse<FspNote>>, Error> {
         let requests = self.pending.get(&id).ok_or(Error::UnknownClaim)?;
         let signed = self.mint.sign(requests, b"fsp", ())?;
-        esp.complete_all(responses, keyset)?;
+        esp.complete_all(points, responses, keyset)?;
         let requests = self.pending.remove(&id).ok_or(Error::UnknownClaim)?;
         self.mint.record_issued(&requests);
         Ok(signed)

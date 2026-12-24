@@ -1,5 +1,7 @@
 use air::names::secp256k1::SecretKey;
-use air::{Contract, Id, Instance, Location, Metadata, Name, Output, Request, Resolver, Response};
+use air::{
+    Contract, Id, Instance, Location, Metadata, Name, Output, Request, Resolver, Response, Secret,
+};
 use secp256k1::PublicKey;
 use serde::{Deserialize, Serialize};
 
@@ -10,9 +12,8 @@ use std::hash::Hash;
 use crate::bdhke::Denomination;
 use crate::esp::EspExchangeRequest;
 use crate::fsp::FspExchangeRequest;
-use crate::mint::SpendRequest;
 use crate::note::{
-    Error, EspNote, FspNote, Note, NoteRequest, NoteResponse, PspNote, ReplaceBatch,
+    Error, EspNote, FspNote, Note, NoteRequest, NoteResponse, PspNote, ReplaceBatch, SpendRequest,
 };
 
 //only the claim owner may post requests, only the SPI may post responses
@@ -74,9 +75,7 @@ impl Contract for ClaimContract {
 
 impl ClaimContract {
     //called by psp mint or wallet to derive contract address before writing or reading
-    pub fn location(
-        txid: [u8; 32], claim_name: Name,
-    ) -> Location {
+    pub fn location(txid: [u8; 32], claim_name: Name) -> Location {
         Location {
             server: Name::orange_me(),
             key: SecretKey::from_array(*Id::hash(&(txid, claim_name))).unwrap(),
@@ -245,6 +244,10 @@ impl<X: Sent> ExchangeContract<X> {
     pub fn state(&self) -> &ExchangeState<X> {
         &self.state
     }
+    //getter for the server an exchange was made for, the ASO drops a contract that names another server before it touches any notes
+    pub fn server(&self) -> Name {
+        self.server
+    }
     //called by the SPI and ASO after Instance::response, if AIR rejected an Answered or Refused post while the contract is still Requested, re-queues that pending state
     pub fn resend_rejected(
         instance: &mut Instance<Self>, output: &Output<<Self as Contract>::Result>,
@@ -265,13 +268,22 @@ impl<X: Sent> ExchangeContract<X> {
     pub fn is_finished(&self) -> bool {
         matches!(self.state, ExchangeState::Answered(_) | ExchangeState::Refused(_))
     }
-    //called by the SPI and ASO with AIR's answer for a single-step exchange, replace or spend contract, resends a rejected post, drops the contract once Answered or Refused is confirmed, or handles a requested contract and posts Answered or Refused
+    //called by the SPI and ASO when they are handed a contract location, joins the contract and tracks it by id, a contract already in progress is kept if it is handed over again
+    pub fn receive(
+        map: &mut HashMap<Id, Instance<Self>>, secret: &Secret, location: Location,
+    ) -> Result<(), Error> {
+        let instance =
+            Instance::receive(secret.clone(), location).map_err(|_| Error::WrongRequest)?;
+        map.entry(instance.id()).or_insert(instance);
+        Ok(())
+    }
+    //called by the SPI and ASO with AIR's answer for a single-step exchange, replace or spend contract, resends a rejected post, drops the contract once Answered or Refused is confirmed or if it names another server, or handles a requested contract and posts Answered or Refused
     pub async fn respond<
         R: Resolver,
         F: FnOnce(&X) -> Result<Vec<NoteResponse<X::Note>>, Error>,
     >(
-        map: &mut HashMap<Id, Instance<Self>>, id: Id, resolver: &mut R, response: Response,
-        handle: F,
+        map: &mut HashMap<Id, Instance<Self>>, id: Id, server: Name, resolver: &mut R,
+        response: Response, handle: F,
     ) -> Result<(), Error> {
         let instance = map.get_mut(&id).ok_or(Error::UnknownClaim)?;
         let output = instance.response(resolver, response).await;
@@ -280,29 +292,35 @@ impl<X: Sent> ExchangeContract<X> {
             map.remove(&id);
             return Ok(());
         }
-        if let Some(ExchangeState::Requested(request)) = instance.pending().map(Self::state) {
-            let state = match handle(request) {
-                Ok(signed) => ExchangeState::Answered(signed),
-                Err(error) => ExchangeState::Refused(Refusal::try_from(error)?),
-            };
-            instance.send(state).map_err(|()| Error::WrongRequest)?;
+        if let Some(contract) = instance.pending() {
+            if contract.server != server {
+                map.remove(&id);
+                return Err(Error::WrongRequest);
+            }
+            if let ExchangeState::Requested(request) = contract.state() {
+                let state = match handle(request) {
+                    Ok(signed) => ExchangeState::Answered(signed),
+                    Err(error) => ExchangeState::Refused(Refusal::try_from(error)?),
+                };
+                instance.send(state).map_err(|()| Error::WrongRequest)?;
+            }
         }
         Ok(())
     }
 }
 
-//called by the spi and wallets to read contracts by start or by key if pending
-pub trait Instances<K> {
-    fn start(&mut self) -> HashMap<K, Request>;
-    fn request(&mut self) -> HashMap<K, Request>;
+//called by the SPI and ASO to collect start or pending AIR requests for a map of contracts, tagging each key
+pub trait Instances {
+    fn start<T>(&mut self, tag: fn(Id) -> T) -> impl Iterator<Item = (T, Request)>;
+    fn request<T>(&mut self, tag: fn(Id) -> T) -> impl Iterator<Item = (T, Request)>;
 }
 
-impl<K: Copy + Eq + Hash, C: Contract> Instances<K> for HashMap<K, Instance<C>> {
-    fn start(&mut self) -> HashMap<K, Request> {
-        self.iter_mut().map(|(key, instance)| (*key, instance.start())).collect()
+impl<C: Contract> Instances for HashMap<Id, Instance<C>> {
+    fn start<T>(&mut self, tag: fn(Id) -> T) -> impl Iterator<Item = (T, Request)> {
+        self.iter_mut().map(move |(key, instance)| (tag(*key), instance.start()))
     }
-    fn request(&mut self) -> HashMap<K, Request> {
-        self.iter_mut().filter_map(|(key, instance)| Some((*key, instance.request()?))).collect()
+    fn request<T>(&mut self, tag: fn(Id) -> T) -> impl Iterator<Item = (T, Request)> {
+        self.iter_mut().filter_map(move |(key, instance)| Some((tag(*key), instance.request()?)))
     }
 }
 

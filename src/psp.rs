@@ -4,8 +4,10 @@ use secp256k1::schnorr::Signature;
 use secp256k1::{PublicKey, SECP256K1, SecretKey};
 
 use crate::bdhke::{Denomination, MintKeyset};
-use crate::mint::{Mint, SpendRequest, Year, YearTotals};
-use crate::note::{Error, Note, NoteRequest, NoteResponse, PspNote, Purse, ReplaceRequest};
+use crate::mint::{Mint, YearTotals};
+use crate::note::{
+    Error, Note, NoteRequest, NoteResponse, PspNote, Purse, ReplaceRequest, SpendRequest, Year,
+};
 
 const MAX_AGE_SECS: u64 = 120;
 const MAX_SPREAD_BPS: u64 = 200;
@@ -145,7 +147,7 @@ pub struct PspAudit {
 }
 
 impl PspAudit {
-    pub(crate) fn new(claims: &[Claim], totals: YearTotals) -> Self {
+    fn new(claims: &[Claim], totals: YearTotals) -> Self {
         let mut audit = Self { totals, ..Self::default() };
         for claim in claims {
             match claim.status {
@@ -233,9 +235,10 @@ impl Psp {
         &mut self, request: &SpendRequest<PspNote>, purse: &mut Purse<PspNote>,
     ) -> Result<Vec<NoteResponse<PspNote>>, Error> {
         let change = self.mint.process_spend(request, b"psp", ())?;
-        let requests = purse.request(&Denomination::split(request.amount), (), self.mint.issuer);
+        let requests = purse.request(&Denomination::split(request.amount), self.mint.issuer, ());
         let signed = self.mint.sign(&requests, b"psp", ()).unwrap();
-        purse.complete_all(signed, |year, ()| self.keyset(year)).unwrap();
+        let points: Vec<_> = requests.iter().map(|request| request.point).collect();
+        purse.complete_all(&points, signed, |year, ()| self.keyset(year)).unwrap();
         self.mint.record_issued(&requests);
         Ok(change)
     }
@@ -283,7 +286,7 @@ impl Psp {
             claim.status = ClaimStatus::Conflicted(name);
         }
     }
-    //called by the psp mint, handling a pspclaimrequest built by the users wallet, this is where psp notes are issued
+    //called by Spi::response with the wallet's note requests for an unclaimed txid, this is where psp notes are issued
     pub fn sign_claim(
         &mut self, txid: [u8; 32], requests: &[NoteRequest<PspNote>], now: u64,
     ) -> Result<Vec<NoteResponse<PspNote>>, Error> {
@@ -326,9 +329,21 @@ impl Psp {
         u64::try_from(cents).unwrap_or(u64::MAX)
     }
 }
-//an entry on psp mint's claim list, receive creates it with its sats, locked price and tier and unlocks it once it reaches that tier, .sign_claim and .expire() update it
+
+//mint's tracking status for each PSP purchase, Locked holds the purchase key until the payment reaches its tier, Conflicted keeps it in case a double spent payment comes back
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClaimStatus {
+    Locked(Name),
+    Conflicted(Name),
+    Unclaimed,
+    Claimed(u64),
+    Expired(u64),
+    Kept(u64),
+}
+
+//an entry on psp mint's claim list, receive creates it with its sats, locked price and tier and unlocks it once it reaches that tier, .conflict, .sign_claim and .expire() update it
 #[derive(Debug)]
-pub struct Claim {
+struct Claim {
     txid: [u8; 32],
     sats: u64,
     rate: BtcPrice,
@@ -383,15 +398,4 @@ impl Claim {
         self.open_until = Some(now.saturating_add(CLAIM_WINDOW_SECS));
         Some((purchase_key, Denomination::split(self.amount)))
     }
-}
-
-//mint's tracking status for each PSP purchase, Locked holds the purchase key until the payment reaches its tier, Conflicted keeps it in case a double spent payment comes back
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ClaimStatus {
-    Locked(Name),
-    Conflicted(Name),
-    Unclaimed,
-    Claimed(u64),
-    Expired(u64),
-    Kept(u64),
 }

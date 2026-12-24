@@ -6,7 +6,6 @@ use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 
 use crate::bdhke::{BlindedMessage, BlindedSignature, Denomination, MintKeyset, SecretKeyset};
-use crate::mint::{SpendRequest, Year};
 
 //global error types
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,14 +32,26 @@ pub enum Error {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WithdrawRequest<N: Note> {
     pub amount: Denomination,
-    pub terms: N::RequestTerms,
     pub issuer: PublicKey,
+    pub terms: N::RequestTerms,
 }
 
 //the note taken out of the purse, handed to another party, who swaps it at the mint via accept_spend
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct WithdrawResponse<N: Note> {
     pub note: N,
+}
+
+//users wallet builds this in purse::spend, through Wallet::psp_spend or Wallet::fsp_spend, and sends it in a spend contract, the mint handles it in mint::process_spend and posts the change
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(bound(serialize = "N: serde::Serialize, N::RequestTerms: serde::Serialize"))]
+#[serde(bound(
+    deserialize = "N: serde::Deserialize<'de>, N::RequestTerms: serde::Deserialize<'de>"
+))]
+pub struct SpendRequest<N: Note> {
+    pub notes: Vec<WithdrawResponse<N>>,
+    pub change: Vec<NoteRequest<N>>,
+    pub amount: u64,
 }
 
 //primary service points
@@ -51,17 +62,21 @@ pub struct PspNote(BaseNote);
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FspNote(BaseNote);
 
+//public key of an AIR service, used on ESP notes and FSP calls so a service key cannot be swapped with an issuer key
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct Service(pub PublicKey);
+
 //encumbered service points
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct EspNote {
     base: BaseNote,
-    service: PublicKey,
+    service: Service,
     issued: Month,
 }
 
 impl EspNote {
     //returns the service of an esp note
-    pub fn service(&self) -> PublicKey {
+    pub fn service(&self) -> Service {
         self.service
     }
     //returns the maturity date of an esp note
@@ -83,7 +98,7 @@ pub trait Note: Clone + Debug + PartialEq + Eq {
     //called by users wallet through purse::accept_spend, also used by fsp mint for fsp::exchange
     //prepares a swap of an old note for a new note
     fn replace(self) -> (PendingNote<Self>, ReplaceRequest<Self>) {
-        let pending = PendingNote::new(self.base().amount(), self.terms(), self.base().issuer());
+        let pending = PendingNote::new(self.base().amount(), self.base().issuer(), self.terms());
         let request = pending.request();
         (pending, self.base().clone().authorize(request, self.issued()))
     }
@@ -124,23 +139,23 @@ impl Note for FspNote {
 }
 //esp note type
 impl Note for EspNote {
-    type RequestTerms = PublicKey;
+    type RequestTerms = Service;
     type ResponseTerms = Month;
 
-    fn new(base: BaseNote, service: PublicKey, issued: Month) -> Self {
+    fn new(base: BaseNote, service: Service, issued: Month) -> Self {
         Self { base, service, issued }
     }
     fn base(&self) -> &BaseNote {
         &self.base
     }
-    fn terms(&self) -> PublicKey {
+    fn terms(&self) -> Service {
         self.service
     }
     fn issued(&self) -> Month {
         self.issued
     }
-    fn tag(service: &PublicKey) -> Vec<u8> {
-        [&[1][..], &service.serialize()].concat()
+    fn tag(service: &Service) -> Vec<u8> {
+        [&[1][..], &service.0.serialize()].concat()
     }
 }
 
@@ -160,17 +175,11 @@ impl<N: Note> Hash for NoteRequest<N> {
 }
 
 impl<N: Note> NoteRequest<N> {
-    //called by a mint after it issues a note
-    fn complete(
-        &self, keys: &SecretKeyset, year: Year, terms: N::ResponseTerms,
-    ) -> NoteResponse<N> {
-        NoteResponse::new(self, keys, year, terms)
-    }
     //called by mint through mint::sign after a batch of requests has passed the issuer check
     pub fn complete_all(
         requests: &[Self], keys: &SecretKeyset, year: Year, terms: N::ResponseTerms,
     ) -> Vec<NoteResponse<N>> {
-        requests.iter().map(|request| request.complete(keys, year, terms)).collect()
+        requests.iter().map(|request| NoteResponse::new(request, keys, year, terms)).collect()
     }
     //called by wallets and the mints, makes a 32-byte SHA-256 hash of one note request from amount, type, issuer key, and blind point
     //allows a signature over a whole request commit to every note inside, preventing anything from being changed
@@ -183,7 +192,7 @@ impl<N: Note> NoteRequest<N> {
             .finalize()
             .into()
     }
-    //called by espexchangerequest::digest and unclaimednote::digest, adds each noterequest's digest in order to an already started hash
+    //called by espexchangerequest::digest, adds each noterequest's digest in order to an already started hash
     pub fn digest_all(hash: Sha256, requests: &[Self]) -> Sha256 {
         requests.iter().fold(hash, |hash, request| hash.chain_update(request.digest()))
     }
@@ -257,7 +266,7 @@ impl Hash for BaseNote {
 }
 
 impl BaseNote {
-    pub(crate) fn new(
+    fn new(
         amount: Denomination, issuer: PublicKey, year: Year, signature: PublicKey,
         spend_secret: SecretKey,
     ) -> Self {
@@ -324,7 +333,7 @@ impl<N: Note> Hash for ReplaceRequest<N> {
 }
 
 impl<N: Note> ReplaceRequest<N> {
-    //called by a mint after the spent note check, checks old note against amount against requested amount
+    //called by a mint after the spent note check, verifies the old note's signature and signs the new request
     pub fn complete(
         &self, verify_keys: &SecretKeyset, sign_keys: &SecretKeyset, year: Year,
     ) -> Result<NoteResponse<N>, Error> {
@@ -332,7 +341,7 @@ impl<N: Note> ReplaceRequest<N> {
         if !verify_keys.verify(self.request.amount, self.signature, &public_key) {
             return Err(Error::InvalidSignature);
         }
-        Ok(self.request.complete(sign_keys, year, self.issued))
+        Ok(NoteResponse::new(&self.request, sign_keys, year, self.issued))
     }
     //called by Purse::cancel_replace and the wallet when tracking a rollover, rebuilds the original note from a replace request
     pub fn note(&self) -> N {
@@ -370,7 +379,7 @@ pub struct PendingNote<N: Note> {
 }
 
 impl<N: Note> PendingNote<N> {
-    pub fn new(amount: Denomination, terms: N::RequestTerms, issuer: PublicKey) -> Self {
+    pub fn new(amount: Denomination, issuer: PublicKey, terms: N::RequestTerms) -> Self {
         let spend_secret = SecretKey::new(&mut thread_rng());
         let blinded_message = BlindedMessage::new(&spend_secret.public_key(SECP256K1));
         Self { amount, issuer, terms, spend_secret, blinded_message }
@@ -384,10 +393,6 @@ impl<N: Note> PendingNote<N> {
             terms: self.terms,
         }
     }
-    //getter for the blind point of a pendingnote's blinded message
-    pub fn point(&self) -> PublicKey {
-        self.blinded_message.point
-    }
     //called by the wallet for each noteresponse that matches a pendingnote by blind point
     //verifies the mint's proof and unblinds the signature into a finished note
     pub fn response(self, response: NoteResponse<N>, keyset: &MintKeyset) -> Result<N, Error> {
@@ -399,6 +404,10 @@ impl<N: Note> PendingNote<N> {
         let base =
             BaseNote::new(self.amount, self.issuer, response.year, signature, self.spend_secret);
         Ok(N::new(base, self.terms, response.terms))
+    }
+    //getter for the blind point of a pendingnote's blinded message
+    fn point(&self) -> PublicKey {
+        self.blinded_message.point
     }
 }
 
@@ -512,10 +521,10 @@ impl<N: Note> Purse<N> {
     }
     //called by the wallet to create a new noterequest and build the pendingnotes that remain in the purse
     pub fn request(
-        &mut self, amounts: &[Denomination], terms: N::RequestTerms, issuer: PublicKey,
+        &mut self, amounts: &[Denomination], issuer: PublicKey, terms: N::RequestTerms,
     ) -> Vec<NoteRequest<N>> {
         let pending: Vec<_> =
-            amounts.iter().map(|amount| PendingNote::new(*amount, terms, issuer)).collect();
+            amounts.iter().map(|amount| PendingNote::new(*amount, issuer, terms)).collect();
         let requests = pending.iter().map(PendingNote::request).collect();
         self.pending.extend(pending);
         requests
@@ -529,29 +538,29 @@ impl<N: Note> Purse<N> {
         let points: Vec<_> = requests.iter().map(|request| request.point).collect();
         self.cancel_points(&points);
     }
-    //called by pspwallet::spend and fspwallet::spend, takes the notes out of the purse, builds the change requests and returns the spendrequest
+    //called by Wallet::psp_spend and Wallet::fsp_spend, takes the notes out of the purse, builds the change requests and returns the spendrequest
     pub fn spend(
-        &mut self, spend: &[WithdrawRequest<N>], change: &[Denomination], terms: N::RequestTerms,
-        issuer: PublicKey, amount: u64,
+        &mut self, spend: &[WithdrawRequest<N>], change: &[Denomination], issuer: PublicKey,
+        terms: N::RequestTerms, amount: u64,
     ) -> Result<SpendRequest<N>, Error> {
         let notes = self.take(spend)?;
-        let change = self.request(change, terms, issuer);
+        let change = self.request(change, issuer, terms);
         Ok(SpendRequest { notes, change, amount })
     }
-    //called after receiving a noteresponse for a replacerequest started by .accept_spend(), completes the pendingnote
-    pub fn complete(
-        &mut self, response: NoteResponse<N>, keyset: &MintKeyset,
-    ) -> Result<(), Error> {
-        self.complete_all(vec![response], |_, _| Ok(*keyset))
-    }
-    //matches each response to a pendingnote by blind point and turns it into a settled note, all or nothing
+    //matches each response to a pendingnote by blind point and turns it into a settled note, all or nothing, refuses with InvalidProof unless the responses are exactly the notes the contract asked for
     pub fn complete_all(
-        &mut self, responses: Vec<NoteResponse<N>>,
+        &mut self, points: &[PublicKey], responses: Vec<NoteResponse<N>>,
         keyset: impl Fn(Year, N::ResponseTerms) -> Result<MintKeyset, Error>,
     ) -> Result<(), Error> {
+        if responses.len() != points.len() {
+            return Err(Error::InvalidProof);
+        }
         let mut pending = self.pending.clone();
         let mut notes = Vec::new();
         for response in responses {
+            if !points.contains(&response.point) {
+                return Err(Error::InvalidProof);
+            }
             let index = pending
                 .iter()
                 .position(|note| note.point() == response.point)
@@ -568,6 +577,32 @@ impl<N: Note> Purse<N> {
         let (pending, replace) = note.replace();
         self.pending.push(pending);
         replace
+    }
+}
+
+//UTC calendar year for a keyset, stamped on every note and response so mints and wallets know which keyset and spent list apply
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct Year(pub u16);
+
+impl Year {
+    pub fn new(now: u64) -> Self {
+        let days = now / 86_400 + 719_468;
+        let day_of_era = days % 146_097;
+        let year_of_era =
+            (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+        let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+        let year = days / 146_097 * 400 + year_of_era + u64::from(day_of_year >= 306);
+        Self(u16::try_from(year).unwrap_or(u16::MAX))
+    }
+    //called by Wallet::drop_retired, returns the UTC Jan 1 00:00 Unix timestamp used for the 1-hour rollover grace check
+    pub fn start(&self) -> u64 {
+        let year = u64::from(self.0).saturating_sub(1);
+        let era = year / 400;
+        let year_of_era = year % 400;
+        let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + 306;
+        (era * 146_097 + day_of_era).saturating_sub(719_468) * 86_400
     }
 }
 

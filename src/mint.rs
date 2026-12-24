@@ -1,33 +1,9 @@
 use secp256k1::{PublicKey, SECP256K1, SecretKey};
 
+use std::collections::HashSet;
+
 use crate::bdhke::{Denomination, MintKeyset, SecretKeyset};
-use crate::note::{Error, Note, NoteRequest, NoteResponse, ReplaceRequest, WithdrawResponse};
-
-//UTC calendar year for a keyset, stamped on every note and response so mints and wallets know which keyset and spent list apply
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
-pub struct Year(pub u16);
-
-impl Year {
-    pub fn new(now: u64) -> Self {
-        let days = now / 86_400 + 719_468;
-        let day_of_era = days % 146_097;
-        let year_of_era =
-            (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-        let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-        let year = days / 146_097 * 400 + year_of_era + u64::from(day_of_year >= 306);
-        Self(u16::try_from(year).unwrap_or(u16::MAX))
-    }
-    //called by the sub-wallet drop_retired methods, returns the UTC Jan 1 00:00 Unix timestamp used for the 1-hour rollover grace check
-    pub fn start(&self) -> u64 {
-        let year = u64::from(self.0).saturating_sub(1);
-        let era = year / 400;
-        let year_of_era = year % 400;
-        let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + 306;
-        (era * 146_097 + day_of_era).saturating_sub(719_468) * 86_400
-    }
-}
+use crate::note::{Error, Note, NoteRequest, NoteResponse, ReplaceRequest, SpendRequest, Year};
 
 //holds issued, redeemed, and paid totals in units for one year or for all retired years combined, paid is what users paid in spends without their change, counted in the year of the spend
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,37 +38,6 @@ impl YearTotals {
     //for audit views, returns issued minus redeemed over all retired years, the units that expired without being spent or rolled over
     pub fn expired(&self) -> u128 {
         self.retired.issued - self.retired.redeemed
-    }
-}
-
-//users wallet builds this in purse::spend, through pspwallet::spend or fspwallet::spend, and sends it in a spend contract, the mint handles it in mint::process_spend and posts the change
-#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(bound(serialize = "N: serde::Serialize, N::RequestTerms: serde::Serialize"))]
-#[serde(bound(
-    deserialize = "N: serde::Deserialize<'de>, N::RequestTerms: serde::Deserialize<'de>"
-))]
-pub struct SpendRequest<N: Note> {
-    pub notes: Vec<WithdrawResponse<N>>,
-    pub change: Vec<NoteRequest<N>>,
-    pub amount: u64,
-}
-
-//a list of spent notes kept by all 3 mints
-#[derive(Debug, Default)]
-pub struct Spent(Vec<PublicKey>);
-
-impl Spent {
-    //called by Mint::check_spent, returns every key already in the spent list or repeated earlier in the batch, checked before accepting a note for payment, burn or swap
-    pub fn check(&self, keys: &[PublicKey]) -> Vec<PublicKey> {
-        keys.iter()
-            .enumerate()
-            .filter(|&(index, key)| self.0.contains(key) || keys[..index].contains(key))
-            .map(|(_, key)| *key)
-            .collect()
-    }
-    //pushes the key for a spent note into the spent list
-    pub fn record(&mut self, keys: impl IntoIterator<Item = PublicKey>) {
-        self.0.extend(keys)
     }
 }
 
@@ -161,7 +106,7 @@ impl Mint {
         let keys = self.derive_keys(self.current_year, label)?;
         Ok(NoteRequest::complete_all(requests, &keys, self.current_year, terms))
     }
-    //called by Mint::process_spend, Mint::replace, Psp::sign_claim, Esp::record_issued, and Fsp::complete after their operation succeeds, adds the signed request amounts to the current year issued total
+    //called by Mint::process_spend, Mint::replace, Psp::process_spend, Psp::sign_claim, Esp::record_issued, and Fsp::complete after their operation succeeds, adds the signed request amounts to the current year issued total
     pub fn record_issued<'a, N: Note + 'a>(
         &mut self, requests: impl IntoIterator<Item = &'a NoteRequest<N>>,
     ) {
@@ -288,5 +233,21 @@ impl Mint {
                 self.totals.previous.redeemed += u128::from(amount.units());
             }
         }
+    }
+}
+
+//a set of spent note keys kept by all 3 mints
+#[derive(Debug, Default)]
+struct Spent(HashSet<PublicKey>);
+
+impl Spent {
+    //called by Mint::check_spent, returns every key already in the spent set or repeated earlier in the batch, checked before accepting a note for payment, burn or swap
+    fn check(&self, keys: &[PublicKey]) -> Vec<PublicKey> {
+        let mut seen = HashSet::new();
+        keys.iter().filter(|key| self.0.contains(key) || !seen.insert(**key)).copied().collect()
+    }
+    //adds the keys for spent notes to the spent set
+    fn record(&mut self, keys: impl IntoIterator<Item = PublicKey>) {
+        self.0.extend(keys)
     }
 }
