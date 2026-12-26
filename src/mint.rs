@@ -91,10 +91,15 @@ impl Mint {
         }
         self.current_year = year;
     }
-    //called by every mint before signing a request with mint::sign, also in fsp::exchange, refuses wrong issuer
-    pub fn check<N: Note>(&self, requests: &[NoteRequest<N>]) -> Result<(), Error> {
-        if requests.iter().any(|request| request.issuer != self.issuer) {
-            return Err(Error::WrongRequest);
+    //called by every mint before signing a request with mint::sign, in mint::replace, and in fsp::exchange, refuses wrong issuer or repeated blind point in the batch
+    pub fn check<'a, N: Note + 'a>(
+        &self, requests: impl IntoIterator<Item = &'a NoteRequest<N>>,
+    ) -> Result<(), Error> {
+        let mut seen = HashSet::new();
+        for request in requests {
+            if request.issuer != self.issuer || !seen.insert(request.point) {
+                return Err(Error::WrongRequest);
+            }
         }
         Ok(())
     }
@@ -137,7 +142,6 @@ impl Mint {
         let spent: u128 = notes.iter().map(|note| u128::from(note.amount().units())).sum();
         let paid = spent.checked_sub(u128::from(request.amount)).ok_or(Error::WrongAmount)?;
         NoteRequest::check_total(&request.change, paid)?;
-        self.check(&request.change)?;
         //checks the paid notes belong to the mint, then signs the change before consume_notes checks they are validly signed and unspent and marks them spent
         if notes.iter().any(|note| note.issuer() != self.issuer) {
             return Err(Error::WrongRequest);
@@ -156,9 +160,7 @@ impl Mint {
     pub fn replace<N: Note>(
         &mut self, replaces: &[ReplaceRequest<N>], label: impl Fn(&ReplaceRequest<N>) -> Vec<u8>,
     ) -> Result<Vec<NoteResponse<N>>, Error> {
-        if replaces.iter().any(|replace| replace.request.issuer != self.issuer) {
-            return Err(Error::WrongRequest);
-        }
+        self.check(replaces.iter().map(|replace| &replace.request))?;
         let notes: Vec<_> = replaces
             .iter()
             .map(|replace| (replace.year, replace.spend_secret.public_key(SECP256K1)))

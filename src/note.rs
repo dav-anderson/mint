@@ -175,7 +175,7 @@ impl<N: Note> Hash for NoteRequest<N> {
 }
 
 impl<N: Note> NoteRequest<N> {
-    //called by mint through mint::sign after a batch of requests has passed the issuer check
+    //called by mint through mint::sign after a batch of requests has passed the issuer and repeated blind-point checks
     pub fn complete_all(
         requests: &[Self], keys: &SecretKeyset, year: Year, terms: N::ResponseTerms,
     ) -> Vec<NoteResponse<N>> {
