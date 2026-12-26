@@ -252,7 +252,7 @@ impl Psp {
         now: u64,
     ) -> Result<Option<(Name, Vec<Denomination>)>, Error> {
         if self.processed.contains(&txid) {
-            return Err(Error::WrongTxid);
+            return Err(Error::AlreadyProcessed);
         }
         if confirmations < LOCK_CONFIRMATIONS {
             return Ok(None);
@@ -295,10 +295,15 @@ impl Psp {
         &mut self, txid: [u8; 32], requests: &[NoteRequest<PspNote>], now: u64,
     ) -> Result<Vec<NoteResponse<PspNote>>, Error> {
         let index =
-            self.claims.iter().position(|claim| claim.txid == txid).ok_or(Error::WrongTxid)?;
+            self.claims.iter().position(|claim| claim.txid == txid).ok_or(Error::UnknownClaim)?;
         let entry = &self.claims[index];
-        if entry.status != ClaimStatus::Unclaimed {
-            return Err(Error::WrongTxid);
+        match entry.status {
+            ClaimStatus::Unclaimed => {}
+            ClaimStatus::Claimed(_) => return Err(Error::AlreadyProcessed),
+            ClaimStatus::Expired(_) => return Err(Error::ClaimExpired),
+            ClaimStatus::Locked(_) | ClaimStatus::Conflicted(_) | ClaimStatus::Kept(_) => {
+                return Err(Error::WrongRequest);
+            }
         }
         if entry.open_until.is_some_and(|open_until| now > open_until) {
             return Err(Error::ClaimExpired);

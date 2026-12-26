@@ -20,7 +20,7 @@ pub enum Error {
     ClaimExpired,
     BelowMinimum,
     WrongAmount,
-    WrongTxid,
+    AlreadyProcessed,
     NoRate,
     Spent(Vec<PublicKey>),
     WrongRefusal,
