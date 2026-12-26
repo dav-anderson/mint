@@ -230,6 +230,10 @@ impl Psp {
     ) -> Result<Vec<NoteResponse<PspNote>>, Error> {
         self.mint.replace(replaces, |_| b"psp".to_vec())
     }
+    //called by the PSP mint through Spi::response, returns whether each listed note is spent
+    pub fn check_state(&self, keys: &[PublicKey]) -> Vec<bool> {
+        self.mint.check_state(keys)
+    }
     //called by Spi::response, checks a user's payment and signs their change, then reissues the paid amount as new notes in the SPI's own purse
     pub fn process_spend(
         &mut self, request: &SpendRequest<PspNote>, purse: &mut Purse<PspNote>,

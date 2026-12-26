@@ -9,7 +9,9 @@ use secp256k1::PublicKey;
 use std::collections::HashMap;
 
 use crate::bdhke::{Denomination, MintKeyset};
-use crate::claim_contract::{ClaimContract, ClaimState, ExchangeContract, ExchangeState, Sent};
+use crate::claim_contract::{
+    CheckStateRequest, ClaimContract, ClaimState, ExchangeContract, ExchangeState, Sent,
+};
 use crate::esp::EspExchangeRequest;
 use crate::fsp::FspExchangeRequest;
 use crate::note::{
@@ -20,6 +22,9 @@ use crate::psp::PspPurchaseRequest;
 
 const SPI_ADDRESS: &str = "bc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq9e75rs";
 const ROLLOVER_GRACE_SECS: u64 = 3_600;
+
+//wallet's record of one check-state contract, the issuer whose mint was asked, and the keys asked about in order, each with whether its note was already in that purse's spent list when the check was created
+type PendingCheck<X> = (Instance<ExchangeContract<X>>, PublicKey, Vec<(PublicKey, bool)>);
 
 //returned by Wallet::draft_purchase to the wallet app: the unsigned Bitcoin transaction it funds and broadcasts, plus the purchase key and PSP mint key the wallet keeps to record and claim the purchase
 #[derive(Clone, Debug)]
@@ -56,7 +61,7 @@ impl PurchaseDraft {
     }
 }
 
-//tags a contract id (or txid for a PSP claim) as a PSP claim, ESP exchange, FSP exchange, PSP/ESP/FSP replace or PSP/FSP spend, so one start and request covers every contract
+//tags a contract id (or txid for a PSP claim) as a PSP claim, ESP exchange, FSP exchange, PSP/ESP/FSP replace, PSP/FSP spend or PSP/ESP/FSP check-state, so one start and request covers every contract
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ContractKey {
     Psp(Id),
@@ -67,6 +72,9 @@ pub enum ContractKey {
     FspReplace(Id),
     PspSpend(Id),
     FspSpend(Id),
+    PspCheck(Id),
+    EspCheck(Id),
+    FspCheck(Id),
 }
 
 //every RAMP app user, every developer, and every SPI/ASO holds an ecash wallet
@@ -76,13 +84,16 @@ pub struct Wallet {
     purchases: HashMap<Id, PspPurchase>,
     psp_replaces: WalletContracts<ReplaceBatch<PspNote>, PspNote>,
     psp_spends: WalletContracts<SpendRequest<PspNote>, PspNote>,
+    psp_checks: HashMap<Id, PendingCheck<CheckStateRequest<PspNote>>>,
     esp: Purse<EspNote>,
     esp_exchanges: WalletContracts<EspExchangeRequest, PspNote>,
     esp_replaces: WalletContracts<ReplaceBatch<EspNote>, EspNote>,
+    esp_checks: HashMap<Id, PendingCheck<CheckStateRequest<EspNote>>>,
     fsp: Purse<FspNote>,
     fsp_exchanges: WalletContracts<FspExchangeRequest, EspNote>,
     fsp_replaces: WalletContracts<ReplaceBatch<FspNote>, FspNote>,
     fsp_spends: WalletContracts<SpendRequest<FspNote>, FspNote>,
+    fsp_checks: HashMap<Id, PendingCheck<CheckStateRequest<FspNote>>>,
 }
 
 impl Wallet {
@@ -216,35 +227,83 @@ impl Wallet {
     ) -> Result<Location, Error> {
         self.fsp_spends.spend(&mut self.fsp, spend, service.0, amount, change, aso)
     }
-    //called by the wallet, returns the AIR start requests to send for every pending purchase, exchange, replace and spend, tagged by contract kind
+    //called by the wallet to ask the SPI whether listed PSP notes are spent, records whether each was already in the spent list and returns the check-state contract location to hand to the SPI
+    pub fn psp_check_state(
+        &mut self, keys: Vec<PublicKey>, issuer: PublicKey, spi: Name,
+    ) -> Result<Location, Error> {
+        Self::check_state(&mut self.psp_checks, &self.psp, keys, issuer, spi)
+    }
+    //called by the wallet to ask the SPI whether listed ESP notes are spent, records whether each was already in the spent list and returns the check-state contract location to hand to the SPI
+    pub fn esp_check_state(
+        &mut self, keys: Vec<PublicKey>, issuer: PublicKey, spi: Name,
+    ) -> Result<Location, Error> {
+        Self::check_state(&mut self.esp_checks, &self.esp, keys, issuer, spi)
+    }
+    //called by the wallet to ask the ASO whether listed FSP notes are spent, records whether each was already in the spent list and returns the check-state contract location to hand to the ASO
+    pub fn fsp_check_state(
+        &mut self, keys: Vec<PublicKey>, service: Service, aso: Name,
+    ) -> Result<Location, Error> {
+        Self::check_state(&mut self.fsp_checks, &self.fsp, keys, service.0, aso)
+    }
+    //called by the wallet, returns the AIR start requests to send for every pending purchase, exchange, replace, spend and check-state, tagged by contract kind
     pub fn start(&mut self) -> HashMap<ContractKey, Request> {
         let purchases = self
             .purchases
             .iter_mut()
             .map(|(id, purchase)| (ContractKey::Psp(*id), purchase.instance.start()));
+        let psp_checks = self
+            .psp_checks
+            .iter_mut()
+            .map(|(id, (check, _, _))| (ContractKey::PspCheck(*id), check.start()));
+        let esp_checks = self
+            .esp_checks
+            .iter_mut()
+            .map(|(id, (check, _, _))| (ContractKey::EspCheck(*id), check.start()));
+        let fsp_checks = self
+            .fsp_checks
+            .iter_mut()
+            .map(|(id, (check, _, _))| (ContractKey::FspCheck(*id), check.start()));
         purchases
             .chain(self.psp_replaces.start(ContractKey::PspReplace))
             .chain(self.psp_spends.start(ContractKey::PspSpend))
+            .chain(psp_checks)
             .chain(self.esp_exchanges.start(ContractKey::Esp))
             .chain(self.esp_replaces.start(ContractKey::EspReplace))
+            .chain(esp_checks)
             .chain(self.fsp_exchanges.start(ContractKey::Fsp))
             .chain(self.fsp_replaces.start(ContractKey::FspReplace))
             .chain(self.fsp_spends.start(ContractKey::FspSpend))
+            .chain(fsp_checks)
             .collect()
     }
-    //called by the wallet, returns any pending AIR requests to send for every purchase, exchange, replace and spend, tagged by contract kind
+    //called by the wallet, returns any pending AIR requests to send for every purchase, exchange, replace, spend and check-state, tagged by contract kind
     pub fn request(&mut self) -> HashMap<ContractKey, Request> {
         let purchases = self.purchases.iter_mut().filter_map(|(id, purchase)| {
             Some((ContractKey::Psp(*id), purchase.instance.request()?))
         });
+        let psp_checks = self
+            .psp_checks
+            .iter_mut()
+            .filter_map(|(id, (check, _, _))| Some((ContractKey::PspCheck(*id), check.request()?)));
+        let esp_checks = self
+            .esp_checks
+            .iter_mut()
+            .filter_map(|(id, (check, _, _))| Some((ContractKey::EspCheck(*id), check.request()?)));
+        let fsp_checks = self
+            .fsp_checks
+            .iter_mut()
+            .filter_map(|(id, (check, _, _))| Some((ContractKey::FspCheck(*id), check.request()?)));
         purchases
             .chain(self.psp_replaces.request(ContractKey::PspReplace))
             .chain(self.psp_spends.request(ContractKey::PspSpend))
+            .chain(psp_checks)
             .chain(self.esp_exchanges.request(ContractKey::Esp))
             .chain(self.esp_replaces.request(ContractKey::EspReplace))
+            .chain(esp_checks)
             .chain(self.fsp_exchanges.request(ContractKey::Fsp))
             .chain(self.fsp_replaces.request(ContractKey::FspReplace))
             .chain(self.fsp_spends.request(ContractKey::FspSpend))
+            .chain(fsp_checks)
             .collect()
     }
     //called by the wallet with AIR's answer for one PSP purchase
@@ -333,6 +392,104 @@ impl Wallet {
         self.fsp_replaces
             .response(resolver, id, response, &mut self.fsp, |year, ()| keyset(year))
             .await
+    }
+    //called by the wallet with AIR's answer for one PSP check-state, once the SPI's answer is confirmed applies it to that issuer's non-retired notes, a "not spent" answer only brings back notes already spent when the check was sent, drops the check and returns the mint's answers, or drops the check on refusal or a bad answer, or returns None while the answer is not yet confirmed
+    pub async fn psp_check_state_response<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response, current_year: Year,
+    ) -> Result<Option<Vec<(PublicKey, bool)>>, Error> {
+        Self::check_state_response(
+            &mut self.psp_checks,
+            &mut self.psp,
+            resolver,
+            id,
+            response,
+            current_year,
+        )
+        .await
+    }
+    //called by the wallet with AIR's answer for one ESP check-state, once the SPI's answer is confirmed applies it to that issuer's non-retired notes, a "not spent" answer only brings back notes already spent when the check was sent, drops the check and returns the mint's answers, or drops the check on refusal or a bad answer, or returns None while the answer is not yet confirmed
+    pub async fn esp_check_state_response<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response, current_year: Year,
+    ) -> Result<Option<Vec<(PublicKey, bool)>>, Error> {
+        Self::check_state_response(
+            &mut self.esp_checks,
+            &mut self.esp,
+            resolver,
+            id,
+            response,
+            current_year,
+        )
+        .await
+    }
+    //called by the wallet with AIR's answer for one FSP check-state, once the ASO's answer is confirmed applies it to that issuer's non-retired notes, a "not spent" answer only brings back notes already spent when the check was sent, drops the check and returns the mint's answers, or drops the check on refusal or a bad answer, or returns None while the answer is not yet confirmed
+    pub async fn fsp_check_state_response<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response, current_year: Year,
+    ) -> Result<Option<Vec<(PublicKey, bool)>>, Error> {
+        Self::check_state_response(
+            &mut self.fsp_checks,
+            &mut self.fsp,
+            resolver,
+            id,
+            response,
+            current_year,
+        )
+        .await
+    }
+    //called by Wallet::psp_check_state, esp_check_state and fsp_check_state, records for each key whether its note is already in the spent list, creates the check-state contract and returns its location, moves no notes
+    fn check_state<X: Sent<Answer = Vec<bool>> + From<CheckStateRequest<X::Note>>>(
+        checks: &mut HashMap<Id, PendingCheck<X>>, purse: &Purse<X::Note>, keys: Vec<PublicKey>,
+        issuer: PublicKey, server: Name,
+    ) -> Result<Location, Error> {
+        let recorded: Vec<_> =
+            keys.iter()
+                .map(|&key| {
+                    let spent = purse.spent().iter().any(|note| {
+                        note.base().issuer() == issuer && note.base().public_key() == key
+                    });
+                    (key, spent)
+                })
+                .collect();
+        let instance =
+            Instance::new(Secret::new(), (server, X::from(CheckStateRequest::new(keys))))
+                .map_err(|_| Error::WrongRequest)?;
+        let location = *instance.location();
+        checks.insert(instance.id(), (instance, issuer, recorded));
+        Ok(location)
+    }
+    //called by Wallet::psp_check_state_response, esp_check_state_response and fsp_check_state_response, once the mint's answer is confirmed drops the check, applies the answers to that issuer's non-retired notes except a "not spent" answer only brings back notes already spent when the check was sent, and returns the mint's answers, or drops the check on refusal or a bad answer, or returns None while the answer is not yet confirmed
+    async fn check_state_response<R: Resolver, X: Sent<Answer = Vec<bool>>>(
+        checks: &mut HashMap<Id, PendingCheck<X>>, purse: &mut Purse<X::Note>, resolver: &mut R,
+        id: Id, response: Response, current_year: Year,
+    ) -> Result<Option<Vec<(PublicKey, bool)>>, Error> {
+        let (instance, _, _) = checks.get_mut(&id).ok_or(Error::UnknownClaim)?;
+        let output = instance.response(resolver, response).await;
+        if output == Output::Garbage && instance.confirmed().is_none() {
+            checks.remove(&id);
+            return Err(Error::WrongRequest);
+        }
+        match instance.confirmed().map(ExchangeContract::state).cloned() {
+            Some(ExchangeState::Answered(bools)) => {
+                let (_, issuer, recorded) = checks.remove(&id).unwrap();
+                if bools.len() != recorded.len() {
+                    return Err(Error::WrongRequest);
+                }
+                let mut answers = Vec::with_capacity(recorded.len());
+                let mut to_apply = Vec::new();
+                for ((key, was_spent), spent) in recorded.into_iter().zip(bools) {
+                    answers.push((key, spent));
+                    if spent || was_spent {
+                        to_apply.push((key, spent));
+                    }
+                }
+                purse.check_state(issuer, current_year, &to_apply);
+                Ok(Some(answers))
+            }
+            Some(ExchangeState::Refused(reason)) => {
+                checks.remove(&id);
+                Err(Error::from(reason))
+            }
+            _ => Ok(None),
+        }
     }
 }
 
@@ -435,43 +592,6 @@ impl<X: Sent, P: Note> WalletContracts<X, P> {
     ) -> impl Iterator<Item = (ContractKey, Request)> {
         self.instances().filter_map(move |(id, contract)| Some((tag(id), contract.request()?)))
     }
-    async fn response_exchange<R: Resolver>(
-        &mut self, resolver: &mut R, id: Id, response: Response, source: &mut Purse<P>,
-        target: &mut Purse<X::Note>,
-        keyset: impl Fn(Year, <X::Note as Note>::ResponseTerms) -> Result<MintKeyset, Error>,
-    ) -> Result<(), Error> {
-        if let Some((error, paid)) =
-            self.handle_response(resolver, id, response, target, keyset).await?
-        {
-            return Err(source.restore(error, paid));
-        }
-        Ok(())
-    }
-    async fn handle_response<R: Resolver>(
-        &mut self, resolver: &mut R, id: Id, response: Response, target: &mut Purse<X::Note>,
-        keyset: impl Fn(Year, <X::Note as Note>::ResponseTerms) -> Result<MintKeyset, Error>,
-    ) -> Result<Option<(Error, Vec<P>)>, Error> {
-        let in_flight = self.contracts.get_mut(&id).ok_or(Error::UnknownClaim)?;
-        let output = in_flight.contract.response(resolver, response).await;
-        if output == Output::Garbage && in_flight.contract.confirmed().is_none() {
-            let in_flight = self.contracts.remove(&id).unwrap();
-            target.cancel_points(&in_flight.points);
-            return Ok(Some((Error::WrongRequest, in_flight.paid)));
-        }
-        match in_flight.contract.confirmed().map(ExchangeContract::state).cloned() {
-            Some(ExchangeState::Answered(responses)) => {
-                target.complete_all(&in_flight.points, responses, keyset)?;
-                self.contracts.remove(&id);
-                Ok(None)
-            }
-            Some(ExchangeState::Refused(reason)) => {
-                let in_flight = self.contracts.remove(&id).unwrap();
-                target.cancel_points(&in_flight.points);
-                Ok(Some((Error::from(reason), in_flight.paid)))
-            }
-            _ => Ok(None),
-        }
-    }
     fn drop_retired_exchange(
         &mut self, current_year: Year, source: &mut Purse<P>, target: &mut Purse<X::Note>,
     ) -> Vec<P> {
@@ -505,10 +625,58 @@ impl<X: Sent, P: Note> WalletContracts<X, P> {
     }
 }
 
+impl<N: Note, X: Sent<Note = N, Answer = Vec<NoteResponse<N>>>, P: Note> WalletContracts<X, P> {
+    async fn response_exchange<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response, source: &mut Purse<P>,
+        target: &mut Purse<N>,
+        keyset: impl Fn(Year, N::ResponseTerms) -> Result<MintKeyset, Error>,
+    ) -> Result<(), Error> {
+        if let Some((error, paid)) =
+            self.handle_response(resolver, id, response, target, keyset).await?
+        {
+            return Err(source.restore(error, paid));
+        }
+        Ok(())
+    }
+    async fn handle_response<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response, target: &mut Purse<N>,
+        keyset: impl Fn(Year, N::ResponseTerms) -> Result<MintKeyset, Error>,
+    ) -> Result<Option<(Error, Vec<P>)>, Error> {
+        let in_flight = self.contracts.get_mut(&id).ok_or(Error::UnknownClaim)?;
+        let output = in_flight.contract.response(resolver, response).await;
+        if output == Output::Garbage && in_flight.contract.confirmed().is_none() {
+            let in_flight = self.contracts.remove(&id).unwrap();
+            target.cancel_points(&in_flight.points);
+            return Ok(Some((Error::WrongRequest, in_flight.paid)));
+        }
+        match in_flight.contract.confirmed().map(ExchangeContract::state).cloned() {
+            Some(ExchangeState::Answered(responses)) => {
+                target.complete_all(&in_flight.points, responses, keyset)?;
+                self.contracts.remove(&id);
+                Ok(None)
+            }
+            Some(ExchangeState::Refused(reason)) => {
+                let in_flight = self.contracts.remove(&id).unwrap();
+                target.cancel_points(&in_flight.points);
+                Ok(Some((Error::from(reason), in_flight.paid)))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
 impl<X: Sent> WalletContracts<X, X::Note> {
+    fn drop_retired(&mut self, current_year: Year, purse: &mut Purse<X::Note>) -> Vec<X::Note> {
+        let (retired, kept) = self.sweep_retired(current_year, purse);
+        purse.add(kept);
+        retired
+    }
+}
+
+impl<N: Note, X: Sent<Note = N, Answer = Vec<NoteResponse<N>>>> WalletContracts<X, N> {
     async fn response<R: Resolver>(
-        &mut self, resolver: &mut R, id: Id, response: Response, purse: &mut Purse<X::Note>,
-        keyset: impl Fn(Year, <X::Note as Note>::ResponseTerms) -> Result<MintKeyset, Error>,
+        &mut self, resolver: &mut R, id: Id, response: Response, purse: &mut Purse<N>,
+        keyset: impl Fn(Year, N::ResponseTerms) -> Result<MintKeyset, Error>,
     ) -> Result<(), Error> {
         if let Some((error, paid)) =
             self.handle_response(resolver, id, response, purse, keyset).await?
@@ -516,11 +684,6 @@ impl<X: Sent> WalletContracts<X, X::Note> {
             return Err(purse.restore(error, paid));
         }
         Ok(())
-    }
-    fn drop_retired(&mut self, current_year: Year, purse: &mut Purse<X::Note>) -> Vec<X::Note> {
-        let (retired, kept) = self.sweep_retired(current_year, purse);
-        purse.add(kept);
-        retired
     }
 }
 

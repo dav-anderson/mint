@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::Hash;
+use std::marker::PhantomData;
 
 use crate::bdhke::Denomination;
 use crate::esp::EspExchangeRequest;
@@ -132,16 +133,16 @@ impl From<Refusal> for Error {
     }
 }
 
-//returns the state of an fsp or esp exchange, psp, esp or fsp replace or psp or fsp spend contract
+//returns the state of an fsp or esp exchange, psp, esp or fsp replace, psp or fsp spend or psp, esp or fsp check-state contract
 #[derive(Clone, Debug, Hash, Serialize, Deserialize)]
 #[serde(bound = "X: Sent")]
 pub enum ExchangeState<X: Sent> {
     Requested(X),
-    Answered(Vec<NoteResponse<X::Note>>),
+    Answered(X::Answer),
     Refused(Refusal),
 }
 
-//AIR contract that carries an fsp or esp exchange, a psp, esp or fsp replace or a psp or fsp spend
+//AIR contract that carries an fsp or esp exchange, a psp, esp or fsp replace, a psp or fsp spend or a psp, esp or fsp check-state
 #[derive(Clone, Debug, Hash, Serialize, Deserialize)]
 #[serde(bound = "X: Sent")]
 pub struct ExchangeContract<X: Sent> {
@@ -149,17 +150,33 @@ pub struct ExchangeContract<X: Sent> {
     state: ExchangeState<X>,
 }
 
-//any request sent over an exchange contract (exchange, replace or spend), names its note type and its fixed contract id
+//wallet's request sent to a mint asking whether each listed note is spent, the mint looks each key up in its current and previous year spent lists and answers with a matching list of bools
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct CheckStateRequest<N: Note> {
+    pub keys: Vec<PublicKey>,
+    #[serde(skip)]
+    note: PhantomData<N>,
+}
+
+impl<N: Note> CheckStateRequest<N> {
+    pub fn new(keys: Vec<PublicKey>) -> Self {
+        Self { keys, note: PhantomData }
+    }
+}
+
+//any request sent over an exchange contract (exchange, replace, spend or check-state), names its note type, its answer type and its fixed contract id
 pub trait Sent:
     Serialize + for<'a> Deserialize<'a> + Hash + Clone + Debug + Send + Sync + 'static
 {
     type Note: Note<ResponseTerms: Serialize + for<'a> Deserialize<'a> + Send + Sync> + Hash;
+    type Answer: Serialize + for<'a> Deserialize<'a> + Hash + Clone + Debug + Send + Sync;
     //fixed contract id for an exchange request type
     fn id() -> Id;
 }
 
 impl Sent for EspExchangeRequest {
     type Note = EspNote;
+    type Answer = Vec<NoteResponse<EspNote>>;
     fn id() -> Id {
         Id::hash("mint/esp-exchange-contract/v1")
     }
@@ -167,6 +184,7 @@ impl Sent for EspExchangeRequest {
 
 impl Sent for FspExchangeRequest {
     type Note = FspNote;
+    type Answer = Vec<NoteResponse<FspNote>>;
     fn id() -> Id {
         Id::hash("mint/fsp-exchange-contract/v1")
     }
@@ -174,6 +192,7 @@ impl Sent for FspExchangeRequest {
 
 impl Sent for ReplaceBatch<PspNote> {
     type Note = PspNote;
+    type Answer = Vec<NoteResponse<PspNote>>;
     fn id() -> Id {
         Id::hash("mint/psp-replace-contract/v1")
     }
@@ -181,6 +200,7 @@ impl Sent for ReplaceBatch<PspNote> {
 
 impl Sent for ReplaceBatch<EspNote> {
     type Note = EspNote;
+    type Answer = Vec<NoteResponse<EspNote>>;
     fn id() -> Id {
         Id::hash("mint/esp-replace-contract/v1")
     }
@@ -188,6 +208,7 @@ impl Sent for ReplaceBatch<EspNote> {
 
 impl Sent for ReplaceBatch<FspNote> {
     type Note = FspNote;
+    type Answer = Vec<NoteResponse<FspNote>>;
     fn id() -> Id {
         Id::hash("mint/fsp-replace-contract/v1")
     }
@@ -195,6 +216,7 @@ impl Sent for ReplaceBatch<FspNote> {
 
 impl Sent for SpendRequest<PspNote> {
     type Note = PspNote;
+    type Answer = Vec<NoteResponse<PspNote>>;
     fn id() -> Id {
         Id::hash("mint/psp-spend-contract/v1")
     }
@@ -202,15 +224,40 @@ impl Sent for SpendRequest<PspNote> {
 
 impl Sent for SpendRequest<FspNote> {
     type Note = FspNote;
+    type Answer = Vec<NoteResponse<FspNote>>;
     fn id() -> Id {
         Id::hash("mint/fsp-spend-contract/v1")
+    }
+}
+
+impl Sent for CheckStateRequest<PspNote> {
+    type Note = PspNote;
+    type Answer = Vec<bool>;
+    fn id() -> Id {
+        Id::hash("mint/psp-check-state-contract/v1")
+    }
+}
+
+impl Sent for CheckStateRequest<EspNote> {
+    type Note = EspNote;
+    type Answer = Vec<bool>;
+    fn id() -> Id {
+        Id::hash("mint/esp-check-state-contract/v1")
+    }
+}
+
+impl Sent for CheckStateRequest<FspNote> {
+    type Note = FspNote;
+    type Answer = Vec<bool>;
+    fn id() -> Id {
+        Id::hash("mint/fsp-check-state-contract/v1")
     }
 }
 
 impl<X: Sent> Contract for ExchangeContract<X> {
     type Message = ExchangeState<X>;
     type Init = (Name, X);
-    type Result = Result<Option<Vec<NoteResponse<X::Note>>>, ()>;
+    type Result = Result<Option<X::Answer>, ()>;
     //contract type's fixed ID
     fn id() -> Id {
         X::id()
@@ -277,11 +324,8 @@ impl<X: Sent> ExchangeContract<X> {
         map.entry(instance.id()).or_insert(instance);
         Ok(())
     }
-    //called by the SPI and ASO with AIR's answer for a single-step exchange, replace or spend contract, resends a rejected post, drops the contract once Answered or Refused is confirmed or if it names another server, or handles a requested contract and posts Answered or Refused
-    pub async fn respond<
-        R: Resolver,
-        F: FnOnce(&X) -> Result<Vec<NoteResponse<X::Note>>, Error>,
-    >(
+    //called by the SPI and ASO with AIR's answer for a single-step exchange, replace, spend or check-state contract, resends a rejected post, drops the contract once Answered or Refused is confirmed or if it names another server, or handles a requested contract and posts Answered or Refused
+    pub async fn respond<R: Resolver, F: FnOnce(&X) -> Result<X::Answer, Error>>(
         map: &mut HashMap<Id, Instance<Self>>, id: Id, server: Name, resolver: &mut R,
         response: Response, handle: F,
     ) -> Result<(), Error> {

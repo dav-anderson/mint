@@ -572,6 +572,26 @@ impl<N: Note> Purse<N> {
         self.add(notes);
         Ok(())
     }
+    //called by Wallet::check_state_response, moves only that issuer's non-retired notes between unspent and spent to match the mint's answers, leaving pending and retired notes untouched
+    pub fn check_state(
+        &mut self, issuer: PublicKey, current_year: Year, answers: &[(PublicKey, bool)],
+    ) {
+        let cutoff = current_year.0.saturating_sub(1);
+        for &(key, spent) in answers {
+            let (source, target) = if spent {
+                (&mut self.notes, &mut self.spent)
+            } else {
+                (&mut self.spent, &mut self.notes)
+            };
+            while let Some(index) = source.iter().position(|note| {
+                note.base().issuer() == issuer
+                    && note.base().public_key() == key
+                    && note.base().year().0 >= cutoff
+            }) {
+                target.push(source.remove(index));
+            }
+        }
+    }
     //called by Purse::accept_spend and Purse::roll_over, turns one note into a replace request and holds its pending note
     fn replace_note(&mut self, note: N) -> ReplaceRequest<N> {
         let (pending, replace) = note.replace();

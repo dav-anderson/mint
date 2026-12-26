@@ -187,6 +187,14 @@ impl Mint {
         self.record_issued(replaces.iter().map(|replace| &replace.request));
         Ok(responses)
     }
+    //called by Psp::check_state, Esp::check_state and Fsp::check_state, returns whether each listed note is in the current or previous year spent list
+    pub fn check_state(&self, keys: &[PublicKey]) -> Vec<bool> {
+        keys.iter()
+            .map(|key| {
+                self.current_year_spent.0.contains(key) || self.previous_year_spent.0.contains(key)
+            })
+            .collect()
+    }
     //called internally by Mint to derive the secret keyset for an active year and label, refusing unknown future years and retired older years
     fn derive_keys(&self, year: Year, label: &[u8]) -> Result<SecretKeyset, Error> {
         if year > self.current_year {

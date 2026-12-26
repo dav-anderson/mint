@@ -97,6 +97,10 @@ impl Fsp {
     ) -> Result<Vec<NoteResponse<FspNote>>, Error> {
         self.mint.replace(replaces, |_| b"fsp".to_vec())
     }
+    //called by the FSP mint through Aso::response, returns whether each listed note is spent
+    pub fn check_state(&self, keys: &[PublicKey]) -> Vec<bool> {
+        self.mint.check_state(keys)
+    }
     //called by the service's FSP mint inside ASO, handles the spendrequest built by the user
     pub fn process_spend(
         &mut self, request: &SpendRequest<FspNote>,

@@ -4,7 +4,9 @@ use secp256k1::PublicKey;
 use std::collections::HashMap;
 
 use crate::bdhke::MintKeyset;
-use crate::claim_contract::{ExchangeContract, ExchangeState, Instances, Refusal};
+use crate::claim_contract::{
+    CheckStateRequest, ExchangeContract, ExchangeState, Instances, Refusal,
+};
 use crate::fsp::{Fsp, FspExchangeRequest};
 use crate::note::{Error, EspNote, FspNote, Month, ReplaceBatch, SpendRequest, Year};
 use crate::wallet::{ContractKey, Wallet};
@@ -22,6 +24,7 @@ pub struct Aso {
     esp_replaces: HashMap<Id, PendingEspReplace>,
     fsp_replaces: HashMap<Id, Instance<ExchangeContract<ReplaceBatch<FspNote>>>>,
     spends: HashMap<Id, Instance<ExchangeContract<SpendRequest<FspNote>>>>,
+    fsp_checks: HashMap<Id, Instance<ExchangeContract<CheckStateRequest<FspNote>>>>,
 }
 
 impl Aso {
@@ -34,9 +37,10 @@ impl Aso {
             esp_replaces: HashMap::new(),
             fsp_replaces: HashMap::new(),
             spends: HashMap::new(),
+            fsp_checks: HashMap::new(),
         }
     }
-    //called by the ASO when it is handed an FSP exchange, FSP replace or FSP spend contract location, refuses any other contract and joins it
+    //called by the ASO when it is handed an FSP exchange, FSP replace, FSP spend or FSP check-state contract location, refuses any other contract and joins it
     pub fn receive_exchange(&mut self, location: Location) -> Result<(), Error> {
         if location.contract == ExchangeContract::<FspExchangeRequest>::id() {
             ExchangeContract::receive(&mut self.exchanges, &self.secret, location)?;
@@ -44,6 +48,8 @@ impl Aso {
             ExchangeContract::receive(&mut self.fsp_replaces, &self.secret, location)?;
         } else if location.contract == ExchangeContract::<SpendRequest<FspNote>>::id() {
             ExchangeContract::receive(&mut self.spends, &self.secret, location)?;
+        } else if location.contract == ExchangeContract::<CheckStateRequest<FspNote>>::id() {
+            ExchangeContract::receive(&mut self.fsp_checks, &self.secret, location)?;
         } else {
             return Err(Error::WrongRequest);
         }
@@ -57,7 +63,8 @@ impl Aso {
             .map(|(id, (replace, _))| (ContractKey::EspReplace(*id), replace.start()));
         let fsp_replaces = self.fsp_replaces.start(ContractKey::FspReplace);
         let spends = self.spends.start(ContractKey::FspSpend);
-        exchanges.chain(esp_replaces).chain(fsp_replaces).chain(spends).collect()
+        let fsp_checks = self.fsp_checks.start(ContractKey::FspCheck);
+        exchanges.chain(esp_replaces).chain(fsp_replaces).chain(spends).chain(fsp_checks).collect()
     }
     pub fn request(&mut self) -> HashMap<ContractKey, Request> {
         let exchanges = self.exchanges.request(ContractKey::Fsp);
@@ -66,9 +73,10 @@ impl Aso {
         });
         let fsp_replaces = self.fsp_replaces.request(ContractKey::FspReplace);
         let spends = self.spends.request(ContractKey::FspSpend);
-        exchanges.chain(esp_replaces).chain(fsp_replaces).chain(spends).collect()
+        let fsp_checks = self.fsp_checks.request(ContractKey::FspCheck);
+        exchanges.chain(esp_replaces).chain(fsp_replaces).chain(spends).chain(fsp_checks).collect()
     }
-    //called by the ASO with AIR's answer for one contract, resends a rejected post, once the whole contract has been read starts the ESP replace with the SPI for a requested FSP exchange or posts Refused for a bad request, rolling back the pending exchange if starting the SPI replace fails, or once the SPI answers signs the FSP and posts it to the user, or when the SPI refuses or AIR rejects Init cancels the pending ESP and forwards the refusal to the user, or returns UnknownClaim if the user's exchange is gone or finished, or swaps a requested FSP replace batch and posts the answer or Refused in the same step, or checks a requested FSP spend and posts the signed change or Refused in the same step, and drops any contract once its terminal state is confirmed or if it names another server
+    //called by the ASO with AIR's answer for one contract, resends a rejected post, once the whole contract has been read starts the ESP replace with the SPI for a requested FSP exchange or posts Refused for a bad request, rolling back the pending exchange if starting the SPI replace fails, or once the SPI answers signs the FSP and posts it to the user, or when the SPI refuses or AIR rejects Init cancels the pending ESP and forwards the refusal to the user, or returns UnknownClaim if the user's exchange is gone or finished, or swaps a requested FSP replace batch and posts the answer or Refused in the same step, or checks a requested FSP spend and posts the signed change or Refused in the same step, or answers a requested FSP check-state with which of its notes are spent in the same step, and drops any contract once its terminal state is confirmed or if it names another server
     pub async fn response<R: Resolver>(
         &mut self, resolver: &mut R, key: ContractKey, response: Response, spi: Name,
         esp_keyset: impl Fn(Year, Month) -> Result<MintKeyset, Error>,
@@ -181,10 +189,24 @@ impl Aso {
                 .await?;
                 Ok(None)
             }
+            ContractKey::FspCheck(id) => {
+                ExchangeContract::respond(
+                    &mut self.fsp_checks,
+                    id,
+                    self.secret.name(),
+                    resolver,
+                    response,
+                    |request| Ok(self.fsp.check_state(&request.keys)),
+                )
+                .await?;
+                Ok(None)
+            }
             ContractKey::Psp(_)
             | ContractKey::Esp(_)
             | ContractKey::PspReplace(_)
-            | ContractKey::PspSpend(_) => Err(Error::WrongRequest),
+            | ContractKey::PspSpend(_)
+            | ContractKey::PspCheck(_)
+            | ContractKey::EspCheck(_) => Err(Error::WrongRequest),
         }
     }
 }

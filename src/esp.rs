@@ -94,6 +94,10 @@ impl Esp {
     ) -> Result<Vec<NoteResponse<EspNote>>, Error> {
         self.mint.replace(replaces, |replace| Self::label(replace.request.terms, replace.issued))
     }
+    //called by the ESP mint through Spi::response, returns whether each listed note is spent
+    pub fn check_state(&self, keys: &[PublicKey]) -> Vec<bool> {
+        self.mint.check_state(keys)
+    }
     //called by Esp::keyset, exchange, and replace to build the key derivation label for a service and issue month
     fn label(service: Service, month: Month) -> Vec<u8> {
         [&b"esp"[..], &service.0.serialize(), &month.0.to_be_bytes()].concat()
