@@ -111,26 +111,26 @@ impl Mint {
         let keys = self.derive_keys(self.current_year, label)?;
         Ok(NoteRequest::complete_all(requests, &keys, self.current_year, terms))
     }
-    //called by Mint::process_spend, Mint::replace, Psp::process_spend, Psp::sign_claim, Esp::record_issued, and Fsp::complete after their operation succeeds, adds the signed request amounts to the current year issued total
+    //called by Mint::process_spend, Mint::replace, Psp::process_spend, Psp::sign_claim, Esp::record_issued, Esp::recycle, and Fsp::complete after their operation succeeds, adds the signed request amounts to the current year issued total
     pub fn record_issued<'a, N: Note + 'a>(
         &mut self, requests: impl IntoIterator<Item = &'a NoteRequest<N>>,
     ) {
         self.totals.current.issued +=
             requests.into_iter().map(|request| u128::from(request.amount.units())).sum::<u128>();
     }
-    //called by Mint::process_spend and Psp::burn, verifies each note's signature for its year, checks the spent lists, and marks the batch spent all or nothing
-    pub fn consume_notes(
-        &mut self, notes: &[(Year, Denomination, PublicKey, PublicKey)], label: &[u8],
+    //called by Mint::process_spend, Psp::burn, and Esp::recycle, verifies each note's signature for its year and label, checks the spent lists, and marks the batch spent all or nothing
+    pub fn consume_notes<L: AsRef<[u8]>>(
+        &mut self, notes: &[(Year, Denomination, PublicKey, PublicKey, L)],
     ) -> Result<(), Error> {
-        for &(year, amount, signature, public_key) in notes {
-            let keys = self.derive_keys(year, label)?;
-            if !keys.verify(amount, signature, &public_key) {
+        for (year, amount, signature, public_key, label) in notes {
+            let keys = self.derive_keys(*year, label.as_ref())?;
+            if !keys.verify(*amount, *signature, public_key) {
                 return Err(Error::InvalidSignature);
             }
         }
-        let spent: Vec<_> = notes.iter().map(|&(year, _, _, key)| (year, key)).collect();
+        let spent: Vec<_> = notes.iter().map(|(year, _, _, key, _)| (*year, *key)).collect();
         self.check_spent(&spent)?;
-        let marked = notes.iter().map(|&(year, amount, _, key)| (year, key, amount)).collect();
+        let marked = notes.iter().map(|(year, amount, _, key, _)| (*year, *key, *amount)).collect();
         self.mark_spent(marked);
         Ok(())
     }
@@ -149,9 +149,9 @@ impl Mint {
         let change = self.sign(&request.change, label, terms)?;
         let inputs: Vec<_> = notes
             .iter()
-            .map(|note| (note.year(), note.amount(), note.signature(), note.public_key()))
+            .map(|note| (note.year(), note.amount(), note.signature(), note.public_key(), label))
             .collect();
-        self.consume_notes(&inputs, label)?;
+        self.consume_notes(&inputs)?;
         self.record_issued(&request.change);
         self.totals.current.paid += u128::from(request.amount);
         Ok(change)

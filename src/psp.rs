@@ -220,9 +220,9 @@ impl Psp {
         }
         let notes: Vec<_> = burns
             .iter()
-            .map(|burn| (burn.year, burn.amount, burn.signature, burn.public_key))
+            .map(|burn| (burn.year, burn.amount, burn.signature, burn.public_key, b"psp"))
             .collect();
-        self.mint.consume_notes(&notes, b"psp")
+        self.mint.consume_notes(&notes)
     }
     //called by the PSP mint through Spi::response, swaps a batch of PSP notes all or nothing
     pub fn replace(

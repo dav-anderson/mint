@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use crate::claim_contract::{
     CheckStateRequest, ClaimContract, ClaimState, ExchangeContract, Instances,
 };
-use crate::esp::{Esp, EspExchangeRequest};
+use crate::esp::{Esp, EspExchangeRequest, EspRecycleRequest};
 use crate::note::{Error, EspNote, PspNote, ReplaceBatch, SpendRequest, WithdrawRequest};
 use crate::psp::{Psp, PspBurn, PspPurchaseRequest};
 use crate::wallet::{ContractKey, Wallet};
@@ -22,6 +22,7 @@ pub struct Spi {
     exchanges: HashMap<Id, Instance<ExchangeContract<EspExchangeRequest>>>,
     psp_replaces: HashMap<Id, Instance<ExchangeContract<ReplaceBatch<PspNote>>>>,
     esp_replaces: HashMap<Id, Instance<ExchangeContract<ReplaceBatch<EspNote>>>>,
+    esp_recycles: HashMap<Id, Instance<ExchangeContract<EspRecycleRequest>>>,
     spends: HashMap<Id, Instance<ExchangeContract<SpendRequest<PspNote>>>>,
     psp_checks: HashMap<Id, Instance<ExchangeContract<CheckStateRequest<PspNote>>>>,
     esp_checks: HashMap<Id, Instance<ExchangeContract<CheckStateRequest<EspNote>>>>,
@@ -38,6 +39,7 @@ impl Spi {
             exchanges: HashMap::new(),
             psp_replaces: HashMap::new(),
             esp_replaces: HashMap::new(),
+            esp_recycles: HashMap::new(),
             spends: HashMap::new(),
             psp_checks: HashMap::new(),
             esp_checks: HashMap::new(),
@@ -61,7 +63,7 @@ impl Spi {
         self.claims.insert(Id::from(txid), claim);
         Ok(())
     }
-    //called by the SPI when it is handed an ESP exchange, PSP or ESP replace, PSP spend or PSP or ESP check-state contract location, refuses any other contract and joins it
+    //called by the SPI when it is handed an ESP exchange, ESP recycle, PSP or ESP replace, PSP spend or PSP or ESP check-state contract location, refuses any other contract and joins it
     pub fn receive_exchange(&mut self, location: Location) -> Result<(), Error> {
         if location.contract == ExchangeContract::<EspExchangeRequest>::id() {
             ExchangeContract::receive(&mut self.exchanges, &self.secret, location)?;
@@ -69,6 +71,8 @@ impl Spi {
             ExchangeContract::receive(&mut self.psp_replaces, &self.secret, location)?;
         } else if location.contract == ExchangeContract::<ReplaceBatch<EspNote>>::id() {
             ExchangeContract::receive(&mut self.esp_replaces, &self.secret, location)?;
+        } else if location.contract == ExchangeContract::<EspRecycleRequest>::id() {
+            ExchangeContract::receive(&mut self.esp_recycles, &self.secret, location)?;
         } else if location.contract == ExchangeContract::<SpendRequest<PspNote>>::id() {
             ExchangeContract::receive(&mut self.spends, &self.secret, location)?;
         } else if location.contract == ExchangeContract::<CheckStateRequest<PspNote>>::id() {
@@ -85,6 +89,7 @@ impl Spi {
         let exchanges = self.exchanges.start(ContractKey::Esp);
         let psp_replaces = self.psp_replaces.start(ContractKey::PspReplace);
         let esp_replaces = self.esp_replaces.start(ContractKey::EspReplace);
+        let esp_recycles = self.esp_recycles.start(ContractKey::EspRecycle);
         let spends = self.spends.start(ContractKey::PspSpend);
         let psp_checks = self.psp_checks.start(ContractKey::PspCheck);
         let esp_checks = self.esp_checks.start(ContractKey::EspCheck);
@@ -92,6 +97,7 @@ impl Spi {
             .chain(exchanges)
             .chain(psp_replaces)
             .chain(esp_replaces)
+            .chain(esp_recycles)
             .chain(spends)
             .chain(psp_checks)
             .chain(esp_checks)
@@ -102,6 +108,7 @@ impl Spi {
         let exchanges = self.exchanges.request(ContractKey::Esp);
         let psp_replaces = self.psp_replaces.request(ContractKey::PspReplace);
         let esp_replaces = self.esp_replaces.request(ContractKey::EspReplace);
+        let esp_recycles = self.esp_recycles.request(ContractKey::EspRecycle);
         let spends = self.spends.request(ContractKey::PspSpend);
         let psp_checks = self.psp_checks.request(ContractKey::PspCheck);
         let esp_checks = self.esp_checks.request(ContractKey::EspCheck);
@@ -109,12 +116,13 @@ impl Spi {
             .chain(exchanges)
             .chain(psp_replaces)
             .chain(esp_replaces)
+            .chain(esp_recycles)
             .chain(spends)
             .chain(psp_checks)
             .chain(esp_checks)
             .collect()
     }
-    //called by the SPI with AIR's answer for one contract, resends a rejected exchange post, signs a requested PSP claim, or signs a requested ESP exchange, burns the PSP and posts the answer or Refused on a mint error in the same step, or swaps a requested PSP or ESP replace batch and posts the answer or Refused on a mint error in the same step, or checks a requested PSP spend, reissues the paid amount to the SPI's wallet and posts the signed change or Refused on a mint error in the same step, or answers a requested PSP or ESP check-state with which of its notes are spent in the same step, and drops any contract once its terminal state is confirmed
+    //called by the SPI with AIR's answer for one contract, resends a rejected exchange post, signs a requested PSP claim, or signs a requested ESP exchange, burns the PSP and posts the answer or Refused on a mint error in the same step, or recycles a requested ESP batch onto a new service and posts the answer or Refused on a mint error in the same step, or swaps a requested PSP or ESP replace batch and posts the answer or Refused on a mint error in the same step, or checks a requested PSP spend, reissues the paid amount to the SPI's wallet and posts the signed change or Refused on a mint error in the same step, or answers a requested PSP or ESP check-state with which of its notes are spent in the same step, and drops any contract once its terminal state is confirmed
     pub async fn response<R: Resolver>(
         &mut self, resolver: &mut R, key: ContractKey, response: Response, now: u64,
     ) -> Result<(), Error> {
@@ -175,6 +183,17 @@ impl Spi {
                     resolver,
                     response,
                     |request| self.esp.replace(&request.replaces),
+                )
+                .await
+            }
+            ContractKey::EspRecycle(id) => {
+                ExchangeContract::respond(
+                    &mut self.esp_recycles,
+                    id,
+                    self.secret.name(),
+                    resolver,
+                    response,
+                    |request| self.esp.recycle(request, now),
                 )
                 .await
             }

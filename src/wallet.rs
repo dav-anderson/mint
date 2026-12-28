@@ -12,7 +12,7 @@ use crate::bdhke::{Denomination, MintKeyset};
 use crate::claim_contract::{
     CheckStateRequest, ClaimContract, ClaimState, ExchangeContract, ExchangeState, Sent,
 };
-use crate::esp::EspExchangeRequest;
+use crate::esp::{EspExchangeRequest, EspRecycleRequest};
 use crate::fsp::FspExchangeRequest;
 use crate::note::{
     Error, EspNote, FspNote, Month, Note, NoteResponse, PendingNote, PspNote, Purse, ReplaceBatch,
@@ -61,7 +61,7 @@ impl PurchaseDraft {
     }
 }
 
-//tags a contract id (or txid for a PSP claim) as a PSP claim, ESP exchange, FSP exchange, PSP/ESP/FSP replace, PSP/FSP spend or PSP/ESP/FSP check-state, so one start and request covers every contract
+//tags a contract id (or txid for a PSP claim) as a PSP claim, ESP exchange, ESP recycle, FSP exchange, PSP/ESP/FSP replace, PSP/FSP spend or PSP/ESP/FSP check-state, so one start and request covers every contract
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ContractKey {
     Psp(Id),
@@ -70,6 +70,7 @@ pub enum ContractKey {
     PspReplace(Id),
     EspReplace(Id),
     FspReplace(Id),
+    EspRecycle(Id),
     PspSpend(Id),
     FspSpend(Id),
     PspCheck(Id),
@@ -88,6 +89,7 @@ pub struct Wallet {
     esp: Purse<EspNote>,
     esp_exchanges: WalletContracts<EspExchangeRequest, PspNote>,
     esp_replaces: WalletContracts<ReplaceBatch<EspNote>, EspNote>,
+    esp_recycles: WalletContracts<EspRecycleRequest, EspNote>,
     esp_checks: HashMap<Id, PendingCheck<CheckStateRequest<EspNote>>>,
     fsp: Purse<FspNote>,
     fsp_exchanges: WalletContracts<FspExchangeRequest, EspNote>,
@@ -117,7 +119,7 @@ impl Wallet {
     pub fn esp_purse(&mut self) -> &mut Purse<EspNote> {
         &mut self.esp
     }
-    //called by the wallet app on year rollover with the current time, drops retired notes from all three purses and, once past the 1-hour rollover grace period, retired in-flight exchanges, replaces and spends, returning the retired PSP, ESP and FSP
+    //called by the wallet app on year rollover with the current time, drops retired notes from all three purses and, once past the 1-hour rollover grace period, retired in-flight exchanges, recycles, replaces and spends, returning the retired PSP, ESP and FSP
     pub fn drop_retired(&mut self, now: u64) -> (Vec<PspNote>, Vec<EspNote>, Vec<FspNote>) {
         let current_year = Year::new(now);
         let mut psp = self.psp.drop_retired(current_year);
@@ -132,6 +134,7 @@ impl Wallet {
                 &mut self.esp,
             ));
             esp.extend(self.esp_replaces.drop_retired(current_year, &mut self.esp));
+            esp.extend(self.esp_recycles.drop_retired(current_year, &mut self.esp));
             esp.extend(self.fsp_exchanges.drop_retired_exchange(
                 current_year,
                 &mut self.esp,
@@ -191,6 +194,31 @@ impl Wallet {
         };
         Ok(location)
     }
+    //called by the wallet to recycle unspent ESP notes onto a different service, checks the input issuers and request before moving the notes into a recycle contract, returns its location, or restores the notes if checks or contract creation fail
+    pub fn esp_recycle(
+        &mut self, spend: &[WithdrawRequest<EspNote>], issuer: PublicKey, service: Service,
+        amounts: &[Denomination], spi: Name,
+    ) -> Result<Location, Error> {
+        if spend.iter().any(|request| request.issuer != issuer) {
+            return Err(Error::WrongRequest);
+        }
+        let notes = self.esp.take(spend)?;
+        let requests = self.esp.request(amounts, issuer, service);
+        let recycle = EspRecycleRequest { service, notes, requests };
+        if let Err(error) = recycle.check() {
+            self.esp.cancel(&recycle.requests);
+            self.esp.add(recycle.notes.into_iter().map(|spend| spend.note).collect());
+            return Err(error);
+        }
+        let paid: Vec<_> = recycle.notes.iter().map(|spend| spend.note.clone()).collect();
+        let points: Vec<_> = recycle.requests.iter().map(|request| request.point).collect();
+        let Ok(location) = self.esp_recycles.create(recycle.clone(), spi, paid, points) else {
+            self.esp.cancel(&recycle.requests);
+            self.esp.add(recycle.notes.into_iter().map(|spend| spend.note).collect());
+            return Err(Error::WrongRequest);
+        };
+        Ok(location)
+    }
     //called by the wallet to initiate a swap of ESP for FSP, returns the exchange contract location to hand to the ASO
     pub fn fsp_exchange(
         &mut self, spend: &[WithdrawRequest<EspNote>], service: Service, amounts: &[Denomination],
@@ -245,7 +273,7 @@ impl Wallet {
     ) -> Result<Location, Error> {
         Self::check_state(&mut self.fsp_checks, &self.fsp, keys, service.0, aso)
     }
-    //called by the wallet, returns the AIR start requests to send for every pending purchase, exchange, replace, spend and check-state, tagged by contract kind
+    //called by the wallet, returns the AIR start requests to send for every pending purchase, exchange, recycle, replace, spend and check-state, tagged by contract kind
     pub fn start(&mut self) -> HashMap<ContractKey, Request> {
         let purchases = self
             .purchases
@@ -269,6 +297,7 @@ impl Wallet {
             .chain(psp_checks)
             .chain(self.esp_exchanges.start(ContractKey::Esp))
             .chain(self.esp_replaces.start(ContractKey::EspReplace))
+            .chain(self.esp_recycles.start(ContractKey::EspRecycle))
             .chain(esp_checks)
             .chain(self.fsp_exchanges.start(ContractKey::Fsp))
             .chain(self.fsp_replaces.start(ContractKey::FspReplace))
@@ -276,7 +305,7 @@ impl Wallet {
             .chain(fsp_checks)
             .collect()
     }
-    //called by the wallet, returns any pending AIR requests to send for every purchase, exchange, replace, spend and check-state, tagged by contract kind
+    //called by the wallet, returns any pending AIR requests to send for every purchase, exchange, recycle, replace, spend and check-state, tagged by contract kind
     pub fn request(&mut self) -> HashMap<ContractKey, Request> {
         let purchases = self.purchases.iter_mut().filter_map(|(id, purchase)| {
             Some((ContractKey::Psp(*id), purchase.instance.request()?))
@@ -299,6 +328,7 @@ impl Wallet {
             .chain(psp_checks)
             .chain(self.esp_exchanges.request(ContractKey::Esp))
             .chain(self.esp_replaces.request(ContractKey::EspReplace))
+            .chain(self.esp_recycles.request(ContractKey::EspRecycle))
             .chain(esp_checks)
             .chain(self.fsp_exchanges.request(ContractKey::Fsp))
             .chain(self.fsp_replaces.request(ContractKey::FspReplace))
@@ -383,6 +413,13 @@ impl Wallet {
         keyset: impl Fn(Year, Month) -> Result<MintKeyset, Error>,
     ) -> Result<(), Error> {
         self.esp_replaces.response(resolver, id, response, &mut self.esp, keyset).await
+    }
+    //called by the wallet with AIR's answer for one ESP recycle, once the SPI's answer is confirmed unblinds the fresh notes into the purse and drops the recycle, or on refusal or rejected Init cancels the pending points and restores the old notes, setting aside notes named as spent
+    pub async fn esp_recycle_response<R: Resolver>(
+        &mut self, resolver: &mut R, id: Id, response: Response,
+        keyset: impl Fn(Year, Month) -> Result<MintKeyset, Error>,
+    ) -> Result<(), Error> {
+        self.esp_recycles.response(resolver, id, response, &mut self.esp, keyset).await
     }
     //called by the wallet with AIR's answer for one FSP replace, once the ASO's answer is confirmed unblinds the fresh notes into the purse and drops the replace, or on refusal or rejected Init cancels the pending points and restores the paid notes, setting aside notes named as spent
     pub async fn fsp_replace_response<R: Resolver>(

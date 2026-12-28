@@ -11,7 +11,7 @@ use std::hash::Hash;
 use std::marker::PhantomData;
 
 use crate::bdhke::Denomination;
-use crate::esp::EspExchangeRequest;
+use crate::esp::{EspExchangeRequest, EspRecycleRequest};
 use crate::fsp::FspExchangeRequest;
 use crate::note::{
     Error, EspNote, FspNote, Note, NoteRequest, NoteResponse, PspNote, ReplaceBatch, SpendRequest,
@@ -93,7 +93,7 @@ impl ClaimContract {
     }
 }
 
-//reason carried in ExchangeState::Refused, sent by the SPI or ASO when rejecting an exchange, replace or spend, Spent names the public keys of the spent notes, the wallet converts it back to an Error for its caller
+//reason carried in ExchangeState::Refused, sent by the SPI or ASO when rejecting an exchange, replace, recycle or spend, Spent names the public keys of the spent notes, the wallet converts it back to an Error for its caller
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Refusal {
     WrongAmount,
@@ -133,7 +133,7 @@ impl From<Refusal> for Error {
     }
 }
 
-//returns the state of an fsp or esp exchange, psp, esp or fsp replace, psp or fsp spend or psp, esp or fsp check-state contract
+//returns the state of an fsp or esp exchange, esp recycle, psp, esp or fsp replace, psp or fsp spend or psp, esp or fsp check-state contract
 #[derive(Clone, Debug, Hash, Serialize, Deserialize)]
 #[serde(bound = "X: Sent")]
 pub enum ExchangeState<X: Sent> {
@@ -142,7 +142,7 @@ pub enum ExchangeState<X: Sent> {
     Refused(Refusal),
 }
 
-//AIR contract that carries an fsp or esp exchange, a psp, esp or fsp replace, a psp or fsp spend or a psp, esp or fsp check-state
+//AIR contract that carries an fsp or esp exchange, an esp recycle, a psp, esp or fsp replace, a psp or fsp spend or a psp, esp or fsp check-state
 #[derive(Clone, Debug, Hash, Serialize, Deserialize)]
 #[serde(bound = "X: Sent")]
 pub struct ExchangeContract<X: Sent> {
@@ -164,7 +164,7 @@ impl<N: Note> CheckStateRequest<N> {
     }
 }
 
-//any request sent over an exchange contract (exchange, replace, spend or check-state), names its note type, its answer type and its fixed contract id
+//any request sent over an exchange contract (exchange, recycle, replace, spend or check-state), names its note type, its answer type and its fixed contract id
 pub trait Sent:
     Serialize + for<'a> Deserialize<'a> + Hash + Clone + Debug + Send + Sync + 'static
 {
@@ -179,6 +179,14 @@ impl Sent for EspExchangeRequest {
     type Answer = Vec<NoteResponse<EspNote>>;
     fn id() -> Id {
         Id::hash("mint/esp-exchange-contract/v1")
+    }
+}
+
+impl Sent for EspRecycleRequest {
+    type Note = EspNote;
+    type Answer = Vec<NoteResponse<EspNote>>;
+    fn id() -> Id {
+        Id::hash("mint/esp-recycle-contract/v1")
     }
 }
 

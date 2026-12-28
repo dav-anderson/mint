@@ -4,7 +4,8 @@ use sha2::{Digest, Sha256};
 use crate::bdhke::MintKeyset;
 use crate::mint::{Mint, YearTotals};
 use crate::note::{
-    Error, EspNote, Month, NoteRequest, NoteResponse, PspNote, ReplaceRequest, Service, Year,
+    Error, EspNote, Month, Note, NoteRequest, NoteResponse, PspNote, ReplaceRequest, Service,
+    WithdrawResponse, Year,
 };
 use crate::psp::PspBurn;
 
@@ -54,6 +55,33 @@ impl EspExchangeRequest {
     }
 }
 
+//request from a wallet to recycle unspent ESP notes onto a different service with maturity reset from the current month, SPI checks the request, signs the fresh ESP under the new service and current month, consumes the old ESP all or nothing, and posts the signed ESP to the recycle contract
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct EspRecycleRequest {
+    pub service: Service,
+    pub notes: Vec<WithdrawResponse<EspNote>>,
+    pub requests: Vec<NoteRequest<EspNote>>,
+}
+
+impl EspRecycleRequest {
+    //called by Wallet::esp_recycle before creating the recycle contract and by Esp::recycle, checks the batch is non-empty, totals match, every output names the new service, and no input is already bound to that service
+    pub fn check(&self) -> Result<(), Error> {
+        if self.notes.is_empty() {
+            return Err(Error::WrongRequest);
+        }
+        let total: u128 =
+            self.notes.iter().map(|spend| u128::from(spend.note.base().amount().units())).sum();
+        NoteRequest::check_total(&self.requests, total)?;
+        if self.requests.iter().any(|request| request.terms != self.service) {
+            return Err(Error::WrongRequest);
+        }
+        if self.notes.iter().any(|spend| spend.note.service() == self.service) {
+            return Err(Error::WrongRequest);
+        }
+        Ok(())
+    }
+}
+
 //ESP mint inside the SPI, wraps the shared Mint that holds its master secret, current year, and spent note lists
 #[derive(Debug)]
 pub struct Esp {
@@ -94,11 +122,40 @@ impl Esp {
     ) -> Result<Vec<NoteResponse<EspNote>>, Error> {
         self.mint.replace(replaces, |replace| Self::label(replace.request.terms, replace.issued))
     }
+    //called by the ESP mint through Spi::response, checks a recycle request, signs fresh ESP bound to the new service and current month, verifies and marks the old ESP notes spent all or nothing, and records the issued total
+    pub fn recycle(
+        &mut self, recycle: &EspRecycleRequest, now: u64,
+    ) -> Result<Vec<NoteResponse<EspNote>>, Error> {
+        recycle.check()?;
+        if recycle.notes.iter().any(|spend| spend.note.base().issuer() != self.mint.issuer) {
+            return Err(Error::WrongRequest);
+        }
+        let month = Month::new(now);
+        let responses =
+            self.mint.sign(&recycle.requests, &Self::label(recycle.service, month), month)?;
+        let inputs: Vec<_> = recycle
+            .notes
+            .iter()
+            .map(|spend| {
+                let base = spend.note.base();
+                (
+                    base.year(),
+                    base.amount(),
+                    base.signature(),
+                    base.public_key(),
+                    Self::label(spend.note.service(), spend.note.issued()),
+                )
+            })
+            .collect();
+        self.mint.consume_notes(&inputs)?;
+        self.mint.record_issued(&recycle.requests);
+        Ok(responses)
+    }
     //called by the ESP mint through Spi::response, returns whether each listed note is spent
     pub fn check_state(&self, keys: &[PublicKey]) -> Vec<bool> {
         self.mint.check_state(keys)
     }
-    //called by Esp::keyset, exchange, and replace to build the key derivation label for a service and issue month
+    //called by Esp::keyset, exchange, replace, and recycle to build the key derivation label for a service and issue month
     fn label(service: Service, month: Month) -> Vec<u8> {
         [&b"esp"[..], &service.0.serialize(), &month.0.to_be_bytes()].concat()
     }
