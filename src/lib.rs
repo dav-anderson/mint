@@ -29,4 +29,4 @@ mod spi;
 pub use spi::Spi;
 
 mod wallet;
-pub use wallet::{ContractKey, PurchaseDraft, Wallet};
+pub use wallet::{ContractKey, FspHandoff, PspHandoff, PurchaseDraft, Wallet};

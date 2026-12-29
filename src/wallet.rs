@@ -4,9 +4,10 @@ use bitcoin::address::NetworkUnchecked;
 use bitcoin::script::PushBytesBuf;
 use bitcoin::transaction::Version;
 use bitcoin::{Address, Amount, Network, ScriptBuf, Transaction, TxOut};
-use secp256k1::PublicKey;
+use secp256k1::ellswift::ElligatorSwift;
+use secp256k1::{PublicKey, SecretKey};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::bdhke::{Denomination, MintKeyset};
 use crate::claim_contract::{
@@ -16,12 +17,13 @@ use crate::esp::{EspExchangeRequest, EspRecycleRequest};
 use crate::fsp::FspExchangeRequest;
 use crate::note::{
     Error, EspNote, FspNote, Month, Note, NoteResponse, PendingNote, PspNote, Purse, ReplaceBatch,
-    ReplaceRequest, Service, SpendRequest, WithdrawRequest, Year,
+    ReplaceRequest, Service, SpendRequest, WithdrawRequest, WithdrawResponse, Year,
 };
 use crate::psp::PspPurchaseRequest;
 
 const SPI_ADDRESS: &str = "bc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq9e75rs";
 const ROLLOVER_GRACE_SECS: u64 = 3_600;
+const MAX_HANDOFF_NOTES: usize = 1_000;
 
 //wallet's record of one check-state contract, the issuer whose mint was asked, and the keys asked about in order, each with whether its note was already in that purse's spent list when the check was created
 type PendingCheck<X> = (Instance<ExchangeContract<X>>, PublicKey, Vec<(PublicKey, bool)>);
@@ -59,6 +61,39 @@ impl PurchaseDraft {
         };
         Self { transaction, purchase_key, psp_mint: *psp_mint }
     }
+}
+
+//sealed PSP handoff package built by Wallet::psp_handoff, holding PSP notes encrypted to the recipient's DID key; the receiving wallet decrypts it and swaps the notes at the SPI via Wallet::accept_psp_handoff
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PspHandoff(pub Vec<u8>);
+
+impl PspHandoff {
+    fn new(notes: &[PspNote], recipient: &PublicKey) -> Self {
+        let recipient =
+            air::PublicKey::from_array(ElligatorSwift::from_pubkey(*recipient).to_array());
+        let bytes = postcard::to_allocvec(notes).unwrap();
+        Self(recipient.encrypt(bytes))
+    }
+    //decrypts a PspHandoff with the recipient's DID secret key and decodes its PSP notes, refusing bad ciphertext, bad encoding or trailing bytes with InvalidPayload; called by Wallet::accept_psp_handoff and by the wallet app to inspect a held package
+    pub fn open(&self, recipient_key: &SecretKey) -> Result<Vec<PspNote>, Error> {
+        let recipient_key =
+            air::names::secp256k1::SecretKey::from_array(recipient_key.secret_bytes())
+                .expect("a secp256k1 secret key is a valid AIR secret key");
+        let bytes = recipient_key.decrypt(self.0.clone()).map_err(|_| Error::InvalidPayload)?;
+        let (notes, rest) =
+            postcard::take_from_bytes::<Vec<PspNote>>(&bytes).map_err(|_| Error::InvalidPayload)?;
+        if !rest.is_empty() {
+            return Err(Error::InvalidPayload);
+        }
+        Ok(notes)
+    }
+}
+
+//unencrypted FSP handoff package built by Wallet::fsp_handoff to move one owner's DID secret key and FSP notes to a new device; Wallet::accept_fsp_handoff adds the notes directly without swapping and returns did_key
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FspHandoff {
+    pub notes: Vec<FspNote>,
+    pub did_key: SecretKey,
 }
 
 //tags a contract id (or txid for a PSP claim) as a PSP claim, ESP exchange, ESP recycle, FSP exchange, PSP/ESP/FSP replace, PSP/FSP spend or PSP/ESP/FSP check-state, so one start and request covers every contract
@@ -119,7 +154,7 @@ impl Wallet {
     pub fn esp_purse(&mut self) -> &mut Purse<EspNote> {
         &mut self.esp
     }
-    //called by the wallet app on year rollover with the current time, drops retired notes from all three purses and, once past the 1-hour rollover grace period, retired in-flight exchanges, recycles, replaces and spends, returning the retired PSP, ESP and FSP
+    //called by the wallet app on year rollover with the current time, drops retired notes from all three purses and, once past the 1-hour rollover grace period, retired in-flight exchanges, recycles, replaces and spends, returning the retired PSP, ESP and FSP (leaving out swept handoff or reclaim bearer notes)
     pub fn drop_retired(&mut self, now: u64) -> (Vec<PspNote>, Vec<EspNote>, Vec<FspNote>) {
         let current_year = Year::new(now);
         let mut psp = self.psp.drop_retired(current_year);
@@ -254,6 +289,82 @@ impl Wallet {
         change: &[Denomination], aso: Name,
     ) -> Result<Location, Error> {
         self.fsp_spends.spend(&mut self.fsp, spend, service.0, amount, change, aso)
+    }
+    //takes matching PSP notes from a single issuer out of self.psp, seals them to recipient's DID key, and returns the PspHandoff alongside the taken notes so the caller can track, check or reclaim them; leaves self.psp unchanged on error
+    pub fn psp_handoff(
+        &mut self, requests: &[WithdrawRequest<PspNote>], recipient: PublicKey,
+    ) -> Result<(PspHandoff, Vec<PspNote>), Error> {
+        let Some(first) = requests.first() else {
+            return Err(Error::WrongRequest);
+        };
+        if requests.len() > MAX_HANDOFF_NOTES
+            || requests.iter().any(|request| request.issuer != first.issuer)
+        {
+            return Err(Error::WrongRequest);
+        }
+        let notes: Vec<_> =
+            self.psp.take(requests)?.into_iter().map(|response| response.note).collect();
+        if let Err(error) = Self::check_handoff(&notes, true) {
+            self.psp.add(notes);
+            return Err(error);
+        }
+        Ok((PspHandoff::new(&notes, &recipient), notes))
+    }
+    //decrypts a received PspHandoff with recipient_key, checks the batch against issuer, and starts the mandatory PSP replace contract with spi, returning its location; the swap does not restore bearer notes into self.psp if refused or swept
+    pub fn accept_psp_handoff(
+        &mut self, handoff: &PspHandoff, recipient_key: &SecretKey, issuer: PublicKey, spi: Name,
+    ) -> Result<Location, Error> {
+        let notes = handoff.open(recipient_key)?;
+        Self::check_handoff(&notes, true)?;
+        if notes.iter().any(|note| note.base().issuer() != issuer) {
+            return Err(Error::WrongRequest);
+        }
+        self.replace_psp_notes(notes, spi)
+    }
+    //starts a PSP replace contract with spi to reclaim previously handed-off notes back into self.psp as fresh notes, returning its location; does not restore the old bearer notes into self.psp if the receiver already swapped them
+    pub fn reclaim_psp_handoff(
+        &mut self, notes: Vec<PspNote>, spi: Name,
+    ) -> Result<Location, Error> {
+        Self::check_handoff(&notes, true)?;
+        self.replace_psp_notes(notes, spi)
+    }
+    //takes matching FSP notes out of self.fsp and packages them with did_key into an unencrypted FspHandoff for the owner's new device; leaves self.fsp unchanged on error
+    pub fn fsp_handoff(
+        &mut self, requests: &[WithdrawRequest<FspNote>], did_key: SecretKey,
+    ) -> Result<FspHandoff, Error> {
+        if requests.is_empty() || requests.len() > MAX_HANDOFF_NOTES {
+            return Err(Error::WrongRequest);
+        }
+        let notes: Vec<_> =
+            self.fsp.take(requests)?.into_iter().map(|response| response.note).collect();
+        if let Err(error) = Self::check_handoff(&notes, false) {
+            self.fsp.add(notes);
+            return Err(error);
+        }
+        Ok(FspHandoff { notes, did_key })
+    }
+    //validates an FspHandoff, refuses with AlreadyProcessed if any note is already held or in flight, adds the FSP notes directly to self.fsp without swapping, and returns the owner's DID secret key
+    pub fn accept_fsp_handoff(&mut self, handoff: FspHandoff) -> Result<SecretKey, Error> {
+        Self::check_handoff(&handoff.notes, false)?;
+        let incoming: HashSet<_> =
+            handoff.notes.iter().map(|note| note.base().public_key()).collect();
+        let duplicate = self
+            .fsp
+            .notes()
+            .iter()
+            .chain(self.fsp.spent())
+            .chain(self.fsp_spends.contracts.values().flat_map(|in_flight| &in_flight.paid))
+            .chain(self.fsp_replaces.contracts.values().flat_map(|in_flight| &in_flight.paid))
+            .any(|note| incoming.contains(&note.base().public_key()));
+        if duplicate {
+            return Err(Error::AlreadyProcessed);
+        }
+        self.fsp.add(handoff.notes);
+        Ok(handoff.did_key)
+    }
+    //returns whether the PSP replace contract with id is still in flight, so the wallet app can tell an unconfirmed swap apart from one that finished or was swept by drop_retired
+    pub fn psp_replace_in_flight(&self, id: Id) -> bool {
+        self.psp_replaces.contracts.contains_key(&id)
     }
     //called by the wallet to ask the SPI whether listed PSP notes are spent, records whether each was already in the spent list and returns the check-state contract location to hand to the SPI
     pub fn psp_check_state(
@@ -398,7 +509,7 @@ impl Wallet {
             .response(resolver, id, response, &mut self.fsp, |year, ()| keyset(year))
             .await
     }
-    //called by the wallet with AIR's answer for one PSP replace, once the SPI's answer is confirmed unblinds the fresh notes into the purse and drops the replace, or on refusal or rejected Init cancels the pending points and restores the paid notes, setting aside notes named as spent
+    //called by the wallet with AIR's answer for one PSP replace, once the SPI's answer is confirmed unblinds the fresh notes into the purse and drops the replace, or on refusal or rejected Init cancels the pending points and, for rollover replaces, restores the paid notes, setting aside notes named as spent; handoff and reclaim replaces drop bearer notes instead
     pub async fn psp_replace_response<R: Resolver>(
         &mut self, resolver: &mut R, id: Id, response: Response,
         keyset: impl Fn(Year) -> Result<MintKeyset, Error>,
@@ -528,6 +639,42 @@ impl Wallet {
             _ => Ok(None),
         }
     }
+    //called by the PSP and FSP handoff methods to refuse empty batches, batches over MAX_HANDOFF_NOTES, duplicate notes, or (for PSP) mixed issuers with WrongRequest
+    fn check_handoff<N: Note>(notes: &[N], single_issuer: bool) -> Result<(), Error> {
+        let Some(first) = notes.first() else {
+            return Err(Error::WrongRequest);
+        };
+        if notes.len() > MAX_HANDOFF_NOTES {
+            return Err(Error::WrongRequest);
+        }
+        let issuer = first.base().issuer();
+        let mut seen = HashSet::with_capacity(notes.len());
+        for note in notes {
+            if (single_issuer && note.base().issuer() != issuer)
+                || !seen.insert(note.base().public_key())
+            {
+                return Err(Error::WrongRequest);
+            }
+        }
+        Ok(())
+    }
+    //called by accept_psp_handoff and reclaim_psp_handoff to build a ReplaceBatch via Purse::accept_spend, open a PSP replace contract with spi, and mark it restore = false so bearer notes are never put into self.psp on refusal or sweep
+    fn replace_psp_notes(&mut self, notes: Vec<PspNote>, spi: Name) -> Result<Location, Error> {
+        let paid = notes.clone();
+        let replaces: Vec<_> = notes
+            .into_iter()
+            .map(|note| self.psp.accept_spend(WithdrawResponse { note }))
+            .collect();
+        let points: Vec<_> = replaces.iter().map(|replace| replace.request.point).collect();
+        let Ok(location) =
+            self.psp_replaces.create(ReplaceBatch { replaces }, spi, paid, points.clone())
+        else {
+            self.psp.cancel_points(&points);
+            return Err(Error::WrongRequest);
+        };
+        self.psp_replaces.contracts.get_mut(&Id::hash(&location)).unwrap().restore = false;
+        Ok(location)
+    }
 }
 
 //wallet's record of one purchase, issuer key, pending notes and claim contract instance, this is dropped after it's claimed
@@ -580,17 +727,18 @@ impl PspPurchase {
     }
 }
 
-//holds one wallet-side contract with its paid notes and pending blind points until the contract is answered, refused, fails Init, or is swept as retired
+//holds one wallet-side contract with its paid notes, pending blind points, and whether refusal or retirement restores the paid notes into the purse (false for PSP handoff and reclaim swaps)
 #[derive(Debug)]
 struct InFlight<X: Sent, P: Note> {
     contract: Instance<ExchangeContract<X>>,
     paid: Vec<P>,
     points: Vec<PublicKey>,
+    restore: bool,
 }
 
 impl<X: Sent, P: Note> InFlight<X, P> {
     fn new(contract: Instance<ExchangeContract<X>>, paid: Vec<P>, points: Vec<PublicKey>) -> Self {
-        Self { contract, paid, points }
+        Self { contract, paid, points, restore: true }
     }
 }
 
@@ -653,6 +801,9 @@ impl<X: Sent, P: Note> WalletContracts<X, P> {
         for id in ids {
             let in_flight = self.contracts.remove(&id).unwrap();
             target.cancel_points(&in_flight.points);
+            if !in_flight.restore {
+                continue;
+            }
             let (expired, valid): (Vec<_>, Vec<_>) =
                 in_flight.paid.into_iter().partition(|note| note.base().year().0 < cutoff);
             retired.extend(expired);
@@ -668,7 +819,7 @@ impl<N: Note, X: Sent<Note = N, Answer = Vec<NoteResponse<N>>>, P: Note> WalletC
         target: &mut Purse<N>,
         keyset: impl Fn(Year, N::ResponseTerms) -> Result<MintKeyset, Error>,
     ) -> Result<(), Error> {
-        if let Some((error, paid)) =
+        if let Some((error, paid, _)) =
             self.handle_response(resolver, id, response, target, keyset).await?
         {
             return Err(source.restore(error, paid));
@@ -678,13 +829,13 @@ impl<N: Note, X: Sent<Note = N, Answer = Vec<NoteResponse<N>>>, P: Note> WalletC
     async fn handle_response<R: Resolver>(
         &mut self, resolver: &mut R, id: Id, response: Response, target: &mut Purse<N>,
         keyset: impl Fn(Year, N::ResponseTerms) -> Result<MintKeyset, Error>,
-    ) -> Result<Option<(Error, Vec<P>)>, Error> {
+    ) -> Result<Option<(Error, Vec<P>, bool)>, Error> {
         let in_flight = self.contracts.get_mut(&id).ok_or(Error::UnknownClaim)?;
         let output = in_flight.contract.response(resolver, response).await;
         if output == Output::Garbage && in_flight.contract.confirmed().is_none() {
             let in_flight = self.contracts.remove(&id).unwrap();
             target.cancel_points(&in_flight.points);
-            return Ok(Some((Error::WrongRequest, in_flight.paid)));
+            return Ok(Some((Error::WrongRequest, in_flight.paid, in_flight.restore)));
         }
         match in_flight.contract.confirmed().map(ExchangeContract::state).cloned() {
             Some(ExchangeState::Answered(responses)) => {
@@ -695,7 +846,7 @@ impl<N: Note, X: Sent<Note = N, Answer = Vec<NoteResponse<N>>>, P: Note> WalletC
             Some(ExchangeState::Refused(reason)) => {
                 let in_flight = self.contracts.remove(&id).unwrap();
                 target.cancel_points(&in_flight.points);
-                Ok(Some((Error::from(reason), in_flight.paid)))
+                Ok(Some((Error::from(reason), in_flight.paid, in_flight.restore)))
             }
             _ => Ok(None),
         }
@@ -715,10 +866,20 @@ impl<N: Note, X: Sent<Note = N, Answer = Vec<NoteResponse<N>>>> WalletContracts<
         &mut self, resolver: &mut R, id: Id, response: Response, purse: &mut Purse<N>,
         keyset: impl Fn(Year, N::ResponseTerms) -> Result<MintKeyset, Error>,
     ) -> Result<(), Error> {
-        if let Some((error, paid)) =
+        if let Some((error, paid, restore)) =
             self.handle_response(resolver, id, response, purse, keyset).await?
         {
-            return Err(purse.restore(error, paid));
+            if restore {
+                return Err(purse.restore(error, paid));
+            }
+            if let Error::Spent(keys) = &error {
+                let named =
+                    paid.iter().filter(|note| keys.contains(&note.base().public_key())).count();
+                if keys.is_empty() || named != keys.len() {
+                    return Err(Error::WrongRefusal);
+                }
+            }
+            return Err(error);
         }
         Ok(())
     }

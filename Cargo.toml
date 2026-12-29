@@ -13,3 +13,4 @@ bitcoin = "0.32"
 rand = "0.8.5"
 air = { git = "https://github.com/ramp-stack/air", rev = "7a4408c" }
 serde = { version = "1", features = ["derive"] }
+postcard = { version = "1.1", features = ["alloc"] }
