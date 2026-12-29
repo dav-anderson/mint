@@ -2,6 +2,8 @@ use rand::thread_rng;
 use secp256k1::schnorr::Signature;
 use secp256k1::{Keypair, PublicKey, SECP256K1, SecretKey};
 use sha2::{Digest, Sha256};
+
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 
@@ -26,6 +28,7 @@ pub enum Error {
     WrongRefusal,
     Retired,
     Unknown,
+    Declined,
 }
 
 //a request made by a wallet to its purse for a specific note
@@ -79,9 +82,9 @@ impl EspNote {
     pub fn service(&self) -> Service {
         self.service
     }
-    //returns the maturity date of an esp note
+    //returns the maturity date of an esp note, saturating so a forged issue month cannot overflow
     pub fn matures(&self) -> Month {
-        Month(self.issued.0 + 25)
+        Month(self.issued.0.saturating_add(25))
     }
 }
 
@@ -486,6 +489,39 @@ impl<N: Note> Purse<N> {
         }
         Ok(notes)
     }
+    //called by Wallet::esp_redeem, removes the notes named by keys in that order after check passes on each, leaving the purse unchanged if a key is repeated or missing or check fails
+    pub fn take_keys(
+        &mut self, keys: &[PublicKey], check: impl Fn(&N) -> Result<(), Error>,
+    ) -> Result<Vec<N>, Error> {
+        let mut wanted = HashMap::with_capacity(keys.len());
+        for (position, &key) in keys.iter().enumerate() {
+            if wanted.insert(key, position).is_some() {
+                return Err(Error::WrongRequest);
+            }
+        }
+        let mut found = vec![None; keys.len()];
+        for (index, note) in self.notes.iter().enumerate() {
+            if let Some(&position) = wanted.get(&note.base().public_key()) {
+                found[position].get_or_insert(index);
+            }
+        }
+        let indices: Vec<usize> = found.into_iter().collect::<Option<_>>().ok_or(Error::NoNote)?;
+        let mut slots = vec![None; self.notes.len()];
+        for (position, index) in indices.into_iter().enumerate() {
+            check(&self.notes[index])?;
+            slots[index] = Some(position);
+        }
+        let mut taken = vec![None; keys.len()];
+        let mut kept = Vec::with_capacity(self.notes.len() - keys.len());
+        for (note, slot) in std::mem::take(&mut self.notes).into_iter().zip(slots) {
+            match slot {
+                Some(position) => taken[position] = Some(note),
+                None => kept.push(note),
+            }
+        }
+        self.notes = kept;
+        Ok(taken.into_iter().map(Option::unwrap).collect())
+    }
     //called by a receiving wallet, holds and replaces a received note from a withdraw response with a fresh note, returns a replace request
     pub fn accept_spend(&mut self, response: WithdrawResponse<N>) -> ReplaceRequest<N> {
         self.replace_note(response.note)
@@ -627,7 +663,9 @@ impl Year {
 }
 
 //issue month of an ESP note; with the service, it picks the signing keyset. Maturity is 25 months after issue
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Month(pub u64);
 
 impl Month {

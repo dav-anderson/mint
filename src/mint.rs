@@ -118,9 +118,9 @@ impl Mint {
         self.totals.current.issued +=
             requests.into_iter().map(|request| u128::from(request.amount.units())).sum::<u128>();
     }
-    //called by Mint::process_spend, Psp::burn, and Esp::recycle, verifies each note's signature for its year and label, checks the spent lists, and marks the batch spent all or nothing
-    pub fn consume_notes<L: AsRef<[u8]>>(
-        &mut self, notes: &[(Year, Denomination, PublicKey, PublicKey, L)],
+    //called by Mint::consume_notes and Esp::check_redeem, verifies each note's signature for its year and label and checks the spent lists without marking anything spent
+    pub fn check_notes<L: AsRef<[u8]>>(
+        &self, notes: &[(Year, Denomination, PublicKey, PublicKey, L)],
     ) -> Result<(), Error> {
         for (year, amount, signature, public_key, label) in notes {
             let keys = self.derive_keys(*year, label.as_ref())?;
@@ -129,7 +129,13 @@ impl Mint {
             }
         }
         let spent: Vec<_> = notes.iter().map(|(year, _, _, key, _)| (*year, *key)).collect();
-        self.check_spent(&spent)?;
+        self.check_spent(&spent)
+    }
+    //called by Mint::process_spend, Psp::burn, Esp::recycle, and Esp::redeem, runs Mint::check_notes on the batch and marks it spent all or nothing
+    pub fn consume_notes<L: AsRef<[u8]>>(
+        &mut self, notes: &[(Year, Denomination, PublicKey, PublicKey, L)],
+    ) -> Result<(), Error> {
+        self.check_notes(notes)?;
         let marked = notes.iter().map(|(year, amount, _, key, _)| (*year, *key, *amount)).collect();
         self.mark_spent(marked);
         Ok(())

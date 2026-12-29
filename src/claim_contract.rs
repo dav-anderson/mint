@@ -11,7 +11,7 @@ use std::hash::Hash;
 use std::marker::PhantomData;
 
 use crate::bdhke::Denomination;
-use crate::esp::{EspExchangeRequest, EspRecycleRequest};
+use crate::esp::{EspExchangeRequest, EspRecycleRequest, EspRedeemRequest};
 use crate::fsp::FspExchangeRequest;
 use crate::note::{
     Error, EspNote, FspNote, Note, NoteRequest, NoteResponse, PspNote, ReplaceBatch, SpendRequest,
@@ -93,7 +93,7 @@ impl ClaimContract {
     }
 }
 
-//reason carried in ExchangeState::Refused, sent by the SPI or ASO when rejecting an exchange, replace, recycle or spend, Spent names the public keys of the spent notes, the wallet converts it back to an Error for its caller
+//reason carried in ExchangeState::Refused, sent by the SPI or ASO when rejecting an exchange, replace, recycle, redemption or spend, Spent names the public keys of the spent notes, Declined means the SPI's operator declined a redemption, the wallet converts it back to an Error for its caller
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Refusal {
     WrongAmount,
@@ -102,6 +102,7 @@ pub enum Refusal {
     Spent(Vec<PublicKey>),
     Unknown,
     Retired,
+    Declined,
 }
 
 impl TryFrom<Error> for Refusal {
@@ -115,6 +116,7 @@ impl TryFrom<Error> for Refusal {
             Error::Spent(keys) => Ok(Self::Spent(keys)),
             Error::Unknown => Ok(Self::Unknown),
             Error::Retired => Ok(Self::Retired),
+            Error::Declined => Ok(Self::Declined),
             _ => Err(error),
         }
     }
@@ -129,6 +131,7 @@ impl From<Refusal> for Error {
             Refusal::Spent(keys) => Self::Spent(keys),
             Refusal::Unknown => Self::Unknown,
             Refusal::Retired => Self::Retired,
+            Refusal::Declined => Self::Declined,
         }
     }
 }
@@ -187,6 +190,14 @@ impl Sent for EspRecycleRequest {
     type Answer = Vec<NoteResponse<EspNote>>;
     fn id() -> Id {
         Id::hash("mint/esp-recycle-contract/v1")
+    }
+}
+
+impl Sent for EspRedeemRequest {
+    type Note = EspNote;
+    type Answer = ();
+    fn id() -> Id {
+        Id::hash("mint/esp-redeem-contract/v1")
     }
 }
 
@@ -299,7 +310,7 @@ impl<X: Sent> ExchangeContract<X> {
     pub fn state(&self) -> &ExchangeState<X> {
         &self.state
     }
-    //getter for the server an exchange was made for, the ASO drops a contract that names another server before it touches any notes
+    //getter for the server an exchange was made for, the ASO and the SPI's redemption handling drop a contract that names another server before it touches any notes
     pub fn server(&self) -> Name {
         self.server
     }

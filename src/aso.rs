@@ -205,6 +205,7 @@ impl Aso {
             | ContractKey::Esp(_)
             | ContractKey::PspReplace(_)
             | ContractKey::EspRecycle(_)
+            | ContractKey::EspRedeem(_)
             | ContractKey::PspSpend(_)
             | ContractKey::PspCheck(_)
             | ContractKey::EspCheck(_) => Err(Error::WrongRequest),
